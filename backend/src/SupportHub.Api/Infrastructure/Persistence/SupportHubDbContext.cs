@@ -5,6 +5,7 @@ using SupportHub.Api.Domain.Abstractions;
 using SupportHub.Api.Domain.Entities;
 using SupportHub.Api.Domain.Entities.Billing;
 using SupportHub.Api.Domain.Entities.Identity;
+using SupportHub.Api.Domain.Entities.Messaging;
 using SupportHub.Api.Domain.ValueObjects;
 
 namespace SupportHub.Api.Infrastructure.Persistence;
@@ -30,6 +31,7 @@ public class SupportHubDbContext(DbContextOptions<SupportHubDbContext> options, 
     public DbSet<TenantSubscription> TenantSubscriptions => Set<TenantSubscription>();
     public DbSet<IdempotentRequest> IdempotentRequests => Set<IdempotentRequest>();
     public DbSet<ProcessedWebhookEvent> ProcessedWebhookEvents => Set<ProcessedWebhookEvent>();
+    public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
 
     private static readonly MethodInfo SetTenantAndSoftDeleteFilterMethod =
         typeof(SupportHubDbContext).GetMethod(nameof(SetTenantAndSoftDeleteFilter), BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -170,6 +172,11 @@ public class SupportHubDbContext(DbContextOptions<SupportHubDbContext> options, 
         modelBuilder.Entity<ProcessedWebhookEvent>(builder =>
         {
             builder.HasIndex(e => e.StripeEventId).IsUnique();
+        });
+
+        modelBuilder.Entity<OutboxMessage>(builder =>
+        {
+            builder.HasIndex(m => m.PublishedAtUtc);
         });
 
         // Generic, reflection-driven query filters: any entity implementing ITenantScoped (+

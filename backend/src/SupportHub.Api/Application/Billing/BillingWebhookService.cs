@@ -1,5 +1,8 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using SupportHub.Api.Application.Billing.Events;
 using SupportHub.Api.Domain.Entities.Billing;
+using SupportHub.Api.Domain.Entities.Messaging;
 using SupportHub.Api.Infrastructure.Persistence;
 using Stripe;
 using Stripe.Checkout;
@@ -43,6 +46,19 @@ public class BillingWebhookService(SupportHubDbContext db)
             {
                 subscription.Status = TenantSubscriptionStatus.Active;
                 subscription.ActivatedAtUtc = DateTime.UtcNow;
+
+                // Same transaction as the status change - the outbox pattern. If the broker is
+                // down at this exact moment, the row still commits; OutboxDispatcher retries
+                // until it eventually gets published, instead of the welcome notification
+                // silently never happening because a direct publish call here would have thrown.
+                var outboxEvent = new SubscriptionActivatedMessage(
+                    subscription.Id, subscription.TenantId.Value, subscription.PlanName, subscription.BillingEmail, stripeEvent.Id);
+                db.OutboxMessages.Add(new OutboxMessage
+                {
+                    EventType = nameof(SubscriptionActivatedMessage),
+                    Payload = JsonSerializer.Serialize(outboxEvent),
+                    CorrelationId = stripeEvent.Id,
+                });
             }
         }
 

@@ -21,7 +21,8 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 - **Authentication, RBAC, and SSO**: JWT access + refresh tokens, a tenant-scoped `User`/`Role`/`Permission` model, and Google/GitHub/OIDC (Keycloak or Entra ID) external login — every business endpoint derives its tenant exclusively from the signed JWT, never a client-suppliable header (see "Authentication, RBAC, and SSO" below)
 - **Billing**: real Stripe Checkout + webhook signature verification + a retry/circuit-breaker/timeout resilience pipeline, ported from `08-payments-webhooks` and adapted to a per-tenant plan-upgrade flow — see "Billing" below
 - **Redis distributed caching**: cache-aside over the hottest read path in the API (tenant-by-slug resolution) and the plan catalog, deliberately **not** applied to ticket search (genuinely volatile data) — ported from `04-url-shortener-caching`, see "Caching" below
-- **Ten genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
+- **Queues and background jobs**: the outbox pattern + a message bus (Azure Service Bus, ready to connect, with a fully functional in-memory default) for subscription-activated welcome notifications, ported from `10-microservices`; a Hangfire recurring job (daily tenant digest), a deliberately different tool than the existing `TicketEscalationSweepService` timer loop — see "Queues and background jobs" below
+- **Twelve genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
 
 ## Architecture
 
@@ -35,15 +36,17 @@ saas-platform/
                             AuditLogEntry, NotificationRecord
         Entities/Identity/ User, Role, Permission, UserRole, RolePermission, RefreshToken, ExternalLogin
         Entities/Billing/  SubscriptionPlan, TenantSubscription, IdempotentRequest, ProcessedWebhookEvent
+        Entities/Messaging/ OutboxMessage (see bugs #11-12 for the Hangfire wiring, not this entity)
         ValueObjects/      TenantId, TicketId, CustomerId, UserId, EmailAddress, TicketStatus, TicketPriority
         Events/            TicketCreated/Resolved/Closed/Reopened/CommentAdded/EscalatedDomainEvent
       Application/
         Abstractions/      ICurrentTenantService, ICurrentUserService, IDomainEventHandler<T>,
                             IDomainEventDispatcher, INotificationSender, ITicketSearchIndex,
                             IPasswordHasher, ITokenService, IExternalLoginService,
-                            IStripeCheckoutClient, IStripeWebhookVerifier
+                            IStripeCheckoutClient, IStripeWebhookVerifier, ISubscriptionEventPublisher
         Notifications/     TicketClosedNotificationHandler, TicketEscalatedNotificationHandler
         Billing/           BillingCheckoutService, BillingWebhookService
+        Billing/Events/    SubscriptionActivatedMessage (the outbox/bus payload)
       Authorization/       Permissions, Policies, PermissionRequirement/Handler, AuthSchemes
       Infrastructure/
         Persistence/       SupportHubDbContext, Audit/SoftDelete/DomainEventDispatch interceptors
@@ -53,20 +56,25 @@ saas-platform/
                             StripeWebhookVerifier, StripeResiliencePipeline, BillingSeeder
         Caching/           ITenantLookupCache / ISubscriptionPlanCatalogCache (Redis via
                             IDistributedCache), CacheResiliencePipeline (see bugs #9-10)
+        Messaging/         OutboxDispatcher, SubscriptionEventConsumer, InMemoryMessageChannel /
+                            AzureServiceBusSubscriptionEventPublisher
         Storage/           IAttachmentStorage - local disk (default) / Azure Blob
         ImportExport/      CustomerExcelImporter (ClosedXML), TicketCsvExporter (hand-written)
         Pdf/               TicketReportPdfGenerator (QuestPDF)
         Notifications/     SimulatedNotificationSender
         Search/            SqlLikeTicketSearchIndex (default) / ElasticsearchTicketSearchIndex
-        BackgroundJobs/     TicketEscalationSweepService
+        BackgroundJobs/     TicketEscalationSweepService (timer loop), TenantDigestJob (Hangfire,
+                            see bugs #11-12)
       GraphQL/             Query, Types/ - read-only, alongside the REST API, RequireAuthorization()
       Controllers/         Tenants, Auth, Customers, Tickets, Notifications, Billing, Webhooks
       Middleware/          TenantResolutionMiddleware - header pre-auth, JWT claim once authenticated
-      Migrations/          EF Core migrations (InitialCreate, AddBilling) - not EnsureCreated(), see bug #6 below
+      Migrations/          EF Core migrations (InitialCreate, AddBilling, AddOutbox) - not
+                            EnsureCreated(), see bug #6 below
     tests/SupportHub.Tests/
       Domain/              TicketTests - pure unit tests, no database
       Infrastructure/      MultiTenancyIsolationTests, AuditAndDomainEventTests (Sqlite)
       Integration/         Full HTTP-level tests via WebApplicationFactory, incl. AuthTests, BillingTests,
+                            MessagingTests (outbox->bus->consumer end to end), TenantDigestJobTests,
                             TestAuthHelper, StripeTestEvents (genuine Stripe-signed test payloads)
   docker-compose.yml       Elasticsearch, for the search feature specifically (not run - no Docker)
 ```
@@ -245,9 +253,47 @@ instance at all** (this environment has no Docker, so no Redis container either 
 compose.yml`); the 59-test suite swaps Redis for an in-memory `IDistributedCache` for `dotnet
 test`, so neither bug could have been caught there:
 
+## Queues and background jobs
+
+Two genuinely different tools for two different problems, deliberately not the same one
+everywhere:
+
+**The outbox pattern + a message bus**, ported and adapted from `10-microservices`'s
+`OutboxMessage`/`OutboxDispatcher`. When a Stripe webhook activates a tenant's subscription,
+`BillingWebhookService` writes an `OutboxMessage` row in the *same transaction* as the status
+change - not a direct call to the message bus, which would reintroduce the exact dual-write
+problem the outbox pattern exists to avoid (a broker outage at the moment of activation would
+otherwise mean the subscription is Active but nobody ever gets notified). `OutboxDispatcher`
+(a `BackgroundService` polling every 2 seconds, 100ms in Testing) picks up unpublished rows and
+publishes them; a consumer (`SubscriptionEventConsumer`) reacts by sending a real welcome
+notification through the existing `INotificationSender`. Targets **Azure Service Bus** (ready to
+connect via `ServiceBus:ConnectionString`, not RabbitMQ - this flagship is meant for Azure, where
+Service Bus is the native, pay-per-operation option with no broker container to keep running) -
+`InMemorySubscriptionEventPublisher`/an in-memory `Channel<string>` is the default and is what
+every test actually exercises, a fully functional local substitute, not a disabled mode, same
+spirit as `06-order-events`'s `InMemoryEventBus`. Proven end to end, not just per-piece: a
+dedicated test runs a real checkout + a genuinely Stripe-signed webhook, then polls
+`/api/notifications` until the welcome message shows up - proving the whole
+outbox → dispatcher → bus → consumer chain actually delivers, not just that each class compiles.
+
+**A Hangfire recurring job** (`TenantDigestJob`, `Cron.Daily`, SQL Server storage) - a daily digest
+per tenant counting tickets opened/closed in the last 24 hours, emailed to that tenant's
+`TenantAdmin`. Deliberately a different tool than the existing `TicketEscalationSweepService`
+(a plain `BackgroundService` with a `PeriodicTimer`), not a replacement for it: a raw timer loop
+is the right amount of machinery for "check something every N seconds, no real scheduling story
+needed"; a proper job scheduler earns its keep once you want cron-style scheduling, a dashboard,
+and retries - real Hangfire features, not re-implemented by hand. The Hangfire dashboard itself is
+**actually behind authentication** here (`RequireAuthorization()`), unlike `05-report-jobs`'s own
+dashboard (deliberately left wide open there, documented as "local demo, not production") - this
+project has real auth to use, so leaving it open wouldn't have been honest. The job logic itself
+is tested by calling `TenantDigestJob.RunAsync()` directly, bypassing Hangfire's own scheduler
+entirely - same reasoning as `05-report-jobs` testing its own job classes directly: the job's
+logic is what's worth proving, not Hangfire's ability to eventually call a method, and a real
+`Cron.Daily` schedule would make a test wait a day.
+
 ## Real bugs found (not just features that happened to work)
 
-Ten genuine bugs, each found by actually running something and checking, not by assuming a
+Twelve genuine bugs, each found by actually running something and checking, not by assuming a
 plausible-sounding pattern was correct:
 
 1. **Infinite recursion in SaveChangesInterceptor, caught before it shipped.** A throwaway console
@@ -337,6 +383,26 @@ plausible-sounding pattern was correct:
     (not 500, not 14 seconds), and the circuit breaker opens after a handful of failures so
     further calls in the same outage fail in under 200ms instead of paying even the 1-second
     client timeout each time.
+11. **Hangfire's SQL Server storage connects and installs its own schema as soon as it's
+    configured** - not lazy the way EF Core's own `DbContext` is - **which happens before this
+    app's own `db.Database.MigrateAsync()` call ever runs**, since `AddHangfire(...)` is a service
+    registration (necessarily before `builder.Build()`) while the migration only runs after. On a
+    genuinely fresh database this meant Hangfire's own connection attempt could fail before the
+    schema it needs even exists. Caught by reasoning about the exact same thing
+    `05-report-jobs` already found and documented for its own Hangfire setup, not independently
+    rediscovered the hard way - fixed the identical way: a throwaway, manually-constructed
+    `DbContext` runs the real migration before `AddHangfire(...)` is ever called.
+12. **The static `RecurringJob.AddOrUpdate` helper crashed on startup against real SQL Server
+    storage** - `System.InvalidOperationException: Current JobStorage instance has not been
+    initialized yet`, even though `AddHangfire(...UseSqlServerStorage...)` was already registered.
+    Found only by actually running the app (the test suite's `UseInMemoryStorage()` path never hit
+    this), confirmed by Hangfire's own exception message, which names the fix directly: use the
+    service-based `IRecurringJobManager` (resolved from DI, which genuinely has the configured
+    storage) instead of the static `RecurringJob`/`JobStorage.Current` globals, which aren't
+    reliably set in every hosting configuration. Re-verified live: the app starts cleanly, the
+    recurring job is genuinely registered in SQL Server storage (confirmed via Hangfire's own
+    `/hangfire/recurring` page), and the dashboard itself correctly 401s without a JWT and 200s
+    with one.
 
 ## API reference
 
@@ -366,13 +432,15 @@ plausible-sounding pattern was correct:
 | GET | `/api/billing/subscription` | This tenant's latest subscription attempt — 404 if still on the free Starter plan |
 | POST | `/api/billing/checkout` | Creates a pending subscription + real Stripe Checkout Session — requires `tenant.manage` (`TenantAdmin` only) and an `Idempotency-Key` header |
 | POST | `/api/webhooks/stripe` | Stripe's own server-to-server callback — not `[Authorize]`, not tenant-scoped; verified by Stripe signature instead (see "Billing" above) |
+| GET | `/hangfire` | Recurring-job dashboard — `RequireAuthorization()` (any valid JWT), see "Queues and background jobs" above for the honest caveat about browser access |
 
 `POST /api/tenants` and every `/api/auth/*` endpoint resolve tenant from an `X-Tenant-Slug`
 header (there's no JWT yet). Every other endpoint is `[Authorize]`-protected and derives tenant
 **exclusively** from the authenticated JWT's `tenant_id` claim — a header is never trusted for
 tenant identity once a JWT exists, see "Authentication, RBAC, and SSO" above for why.
-`/api/webhooks/*` is the one deliberate exception to both rules, since it's Stripe calling back,
-not a tenant's own user — see "Billing" above.
+`/api/webhooks/*` and `/hangfire` are the deliberate exceptions to both rules - the former because
+it's Stripe calling back, not a tenant's own user; the latter because it's a platform-internal
+admin tool, not tenant data at all.
 
 ## Running it locally
 
@@ -381,29 +449,36 @@ cd backend/src/SupportHub.Api
 dotnet run
 ```
 Uses SQL Server LocalDB by default (connection string in `appsettings.json`), applies EF Core
-migrations on startup. No Redis running is completely fine - every cache operation fails safe and
-falls through to the database (see bugs #9-10) - but if you have one locally, it'll be used
-automatically at `localhost:6379`. Create a tenant (`POST /api/tenants`), then register its first
-user (`POST /api/auth/register` with an `X-Tenant-Slug` header — becomes `TenantAdmin`
-automatically), then log in (`POST /api/auth/login`) to get a JWT for every other endpoint.
-Swagger (with a "paste your access token" Bearer auth box) at `/swagger`, GraphQL (Banana Cake Pop
-IDE) at `/graphql` in the browser.
+migrations on startup, and installs Hangfire's own SQL Server schema (bootstrap-migrated first -
+see bug #11). No Redis running is completely fine - every cache operation fails safe and falls
+through to the database (see bugs #9-10) - but if you have one locally, it'll be used
+automatically at `localhost:6379`. No Azure Service Bus configured is also completely fine - an
+in-memory message channel is used instead, fully functional, not a disabled mode. Create a tenant
+(`POST /api/tenants`), then register its first user (`POST /api/auth/register` with an
+`X-Tenant-Slug` header — becomes `TenantAdmin` automatically), then log in
+(`POST /api/auth/login`) to get a JWT for every other endpoint. Swagger (with a "paste your access
+token" Bearer auth box) at `/swagger`, GraphQL (Banana Cake Pop IDE) at `/graphql`, the Hangfire
+dashboard (needs the same bearer token attached - see "Queues and background jobs" above) at
+`/hangfire`, in the browser.
 
 ```bash
 cd backend/tests/SupportHub.Tests
 dotnet test
 ```
-59 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
+62 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
 tests for multi-tenancy/audit/domain-event behavior, and full HTTP-level integration tests
-(`WebApplicationFactory`, in-memory database, `AddDistributedMemoryCache()` instead of Redis)
-covering every feature above plus the full auth flow (register/login/refresh/revoke, RBAC
-enforcement, the cross-tenant-JWT-vs-header isolation proof), the full billing flow (checkout,
-idempotency, genuinely Stripe-signed webhook delivery, invalid-signature rejection,
-duplicate-event dedup, and the `TenantAdmin`-only enforcement on checkout), and the two caching
-proofs (deleting the underlying row right after the first call and confirming a second call still
-succeeds from cache), including file
-upload/download byte-for-byte round-tripping, CSV quoting, Excel import error handling, real PDF
-generation, real notification delivery, and the GraphQL DI-scope fix.
+(`WebApplicationFactory`, in-memory database, `AddDistributedMemoryCache()` instead of Redis,
+`UseInMemoryStorage()` for Hangfire) covering every feature above plus the full auth flow
+(register/login/refresh/revoke, RBAC enforcement, the cross-tenant-JWT-vs-header isolation proof),
+the full billing flow (checkout, idempotency, genuinely Stripe-signed webhook delivery,
+invalid-signature rejection, duplicate-event dedup, and the `TenantAdmin`-only enforcement on
+checkout), the two caching proofs (deleting the underlying row right after the first call and
+confirming a second call still succeeds from cache), the full outbox → dispatcher → in-memory bus
+→ consumer → notification pipeline (polled for, since it's now genuinely asynchronous), and
+`TenantDigestJob.RunAsync()` called directly (bypassing Hangfire's scheduler, same reasoning as
+`05-report-jobs`), including file upload/download byte-for-byte round-tripping, CSV quoting, Excel
+import error handling, real PDF generation, real notification delivery, and the GraphQL DI-scope
+fix.
 
 To exercise checkout against a *real* Stripe account: create a free test-mode account, set
 `Stripe:SecretKey`/`Stripe:WebhookSecret` (via user secrets, not `appsettings.json`), and use the
@@ -429,6 +504,8 @@ to forward real webhook events to this running app locally.
 | Billing — Polly resilience pipeline | Pipeline registered and compiles against the real `Microsoft.Extensions.Http.Resilience` package, same configuration proven to work in `08-payments-webhooks`'s own `StripeResilienceTests` | Triggering an actual retry/circuit-break against real Stripe traffic — no live account to generate real 429/5xx responses against |
 | Caching — cache-aside correctness | Proven, not assumed: dedicated tests delete the underlying DB row right after the first call and confirm a second call still succeeds from cache | — |
 | Caching — resilience when Redis is unreachable | **Fully live-verified, and this is what found bugs #9-10**: ran the real app with zero Redis anywhere in this environment, confirmed `register`/`login` crashed with a real `RedisConnectionException` before the fix, confirmed the fix survives (register/login succeed in low single-digit seconds, then under 200ms once the circuit opens) after it | A real Redis instance actually serving cached data end-to-end — no Redis/Docker in this environment, only the fail-safe-when-absent path was exercised live |
+| Outbox → message bus → consumer pipeline | **Fully end to end**: a dedicated test runs a real checkout + a genuinely Stripe-signed webhook, then polls `/api/notifications` until the welcome message appears, proving the whole chain actually delivers through the in-memory bus | The real Azure Service Bus implementation — no Azure Service Bus namespace connected in this environment, same category as Elasticsearch/Azure Blob |
+| Hangfire (dashboard, recurring job registration, startup against real SQL Server) | **Fully live-verified, and this is what found bugs #11-12**: ran the real app against real SQL Server LocalDB from a fresh database, confirmed the dashboard 401s without a JWT and 200s with one, confirmed the recurring job is genuinely registered in SQL Server storage (`/hangfire/recurring`) | A real `Cron.Daily` firing on its own schedule - `TenantDigestJob.RunAsync()` is verified directly instead, which is what actually proves the job's own logic |
 
 ## Tools, packages & software
 
@@ -440,6 +517,7 @@ to forward real webhook events to this running app locally.
 | SQL Server LocalDB | Local dev | Primary datastore |
 | Elasticsearch | Not run (no Docker) | Real full-text search, once `Elasticsearch:Uri` is configured |
 | Redis | Not run (no Docker) | Distributed cache — the app runs correctly without it (see bugs #9-10); real caching behavior itself isn't exercised live here |
+| Azure Service Bus | Not connected (no Azure account) | Message bus for the outbox pattern — a fully functional in-memory channel is used instead, exercised by every test |
 
 **Backend packages**
 
@@ -463,6 +541,8 @@ to forward real webhook events to this running app locally.
 | `Microsoft.Extensions.Http.Resilience` | `11.1.0` | Polly-based retry/circuit-breaker/timeout pipeline for the outbound Stripe `HttpClient` |
 | `Microsoft.Extensions.Caching.StackExchangeRedis` | `11.0.1` | `IDistributedCache` backed by Redis |
 | `Microsoft.Extensions.Resilience` | `11.1.0` | Non-HTTP Polly resilience pipeline (circuit breaker + timeout) for cache operations |
+| `Azure.Messaging.ServiceBus` | `7.21.0` | Official Azure Service Bus SDK — real message publishing/consumption |
+| `Hangfire.AspNetCore` / `Hangfire.SqlServer` / `Hangfire.InMemory` | `1.8.25` / `1.8.25` / `1.0.0` | Recurring job scheduler, dashboard, SQL Server-backed storage (in-memory for tests) |
 
 **Backend testing packages**
 

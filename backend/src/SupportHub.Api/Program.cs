@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Hangfire;
 using Polly;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Application.Billing;
@@ -14,6 +15,8 @@ using SupportHub.Api.Infrastructure.Caching;
 using SupportHub.Api.Infrastructure.DomainEvents;
 using SupportHub.Api.Infrastructure.Identity;
 using SupportHub.Api.Infrastructure.Identity.Options;
+using SupportHub.Api.Infrastructure.Messaging;
+using SupportHub.Api.Infrastructure.Messaging.Options;
 using SupportHub.Api.Infrastructure.Notifications;
 using SupportHub.Api.Infrastructure.Payments;
 using SupportHub.Api.Infrastructure.Payments.Options;
@@ -46,6 +49,28 @@ builder.Host.UseSerilog((context, services, loggerConfig) =>
 
 var isTesting = builder.Environment.IsEnvironment("Testing");
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+
+if (!isTesting)
+{
+    // Must happen before AddHangfire(...UseSqlServerStorage...) below - Hangfire connects and
+    // installs its own schema as soon as it's configured, which is NOT lazy the way EF Core's own
+    // DbContext is, and happens as part of this builder.Services call, before this app's own
+    // later db.Database.MigrateAsync() (which only runs after app.Build()) has had a chance to
+    // run. If the database doesn't exist yet at this point, Hangfire's connection attempt fails.
+    // A throwaway, manually-constructed DbContext (DI isn't built yet) does the real migration
+    // early enough - same fix 05-report-jobs' own Hangfire setup already needed and documented.
+    try
+    {
+        using var bootstrapContext = new SupportHubDbContext(
+            new DbContextOptionsBuilder<SupportHubDbContext>().UseSqlServer(connectionString).Options,
+            new CurrentTenantService());
+        bootstrapContext.Database.Migrate();
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"Warning: could not migrate the database before startup: {ex.Message}");
+    }
+}
 
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddControllers()
@@ -264,6 +289,63 @@ else
     builder.Services.AddScoped<IStripeCheckoutClient, StripeCheckoutClient>();
 }
 
+// Outbox + message bus (see OutboxMessage's own doc comment for the dual-write problem this
+// solves). InMemorySubscriptionEventPublisher/SubscriptionEventConsumer are a fully functional
+// local substitute, not a disabled/degraded mode, used whenever ServiceBus:ConnectionString is
+// blank - same pattern 06-order-events uses for its InMemoryEventBus.
+builder.Services.Configure<ServiceBusOptions>(builder.Configuration.GetSection(ServiceBusOptions.SectionName));
+builder.Services.AddSingleton<InMemoryMessageChannel>();
+var serviceBusConnectionString = builder.Configuration[$"{ServiceBusOptions.SectionName}:ConnectionString"];
+if (!string.IsNullOrEmpty(serviceBusConnectionString))
+{
+    builder.Services.AddSingleton<ISubscriptionEventPublisher, AzureServiceBusSubscriptionEventPublisher>();
+}
+else
+{
+    builder.Services.AddSingleton<ISubscriptionEventPublisher, InMemorySubscriptionEventPublisher>();
+}
+
+// Tests shouldn't need to wait multiple real seconds for the outbox to drain.
+if (isTesting)
+{
+    OutboxDispatcher.PollInterval = TimeSpan.FromMilliseconds(100);
+}
+
+builder.Services.AddHostedService<OutboxDispatcher>();
+builder.Services.AddHostedService<SubscriptionEventConsumer>();
+
+builder.Services.AddScoped<SupportHub.Api.Infrastructure.BackgroundJobs.TenantDigestJob>();
+
+builder.Services.AddHangfire(config =>
+{
+    config.SetDataCompatibilityLevel(CompatibilityLevel.Version_180)
+        .UseSimpleAssemblyNameTypeSerializer()
+        .UseRecommendedSerializerSettings();
+
+    if (isTesting)
+    {
+        config.UseInMemoryStorage();
+    }
+    else
+    {
+        config.UseSqlServerStorage(connectionString);
+    }
+
+    config.UseFilter(new AutomaticRetryAttribute
+    {
+        Attempts = 5,
+        DelaysInSeconds = isTesting ? [1, 1, 1, 1, 1] : [30, 60, 120, 300, 600],
+    });
+});
+
+builder.Services.AddHangfireServer(options =>
+{
+    if (isTesting)
+    {
+        options.SchedulePollingInterval = TimeSpan.FromMilliseconds(100);
+    }
+});
+
 // Ready-to-connect, not pre-connected (same pattern as 08-payments-webhooks' Stripe keys and
 // the cloud portfolio's own Blob Storage config) - local disk needs zero setup and is what
 // every test and local dev run actually exercises; a real Blob Storage connection string
@@ -325,6 +407,20 @@ using (var seedScope = app.Services.CreateScope())
     await BillingSeeder.SeedAsync(seedDb);
 }
 
+if (!isTesting)
+{
+    // The static RecurringJob.AddOrUpdate helper crashed live on startup -
+    // "Current JobStorage instance has not been initialized yet" - even though
+    // AddHangfire(...UseSqlServerStorage...) was already registered; Hangfire's own exception
+    // message points at exactly the fix applied here: the service-based IRecurringJobManager API,
+    // resolved from DI (which genuinely has the configured storage), instead of the static
+    // RecurringJob/JobStorage.Current globals, which aren't reliably set in every hosting setup.
+    using var recurringJobScope = app.Services.CreateScope();
+    var recurringJobManager = recurringJobScope.ServiceProvider.GetRequiredService<IRecurringJobManager>();
+    recurringJobManager.AddOrUpdate<SupportHub.Api.Infrastructure.BackgroundJobs.TenantDigestJob>(
+        "tenant-daily-digest", j => j.RunAsync(CancellationToken.None), Cron.Daily);
+}
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
@@ -351,6 +447,15 @@ app.MapHealthChecks("/health", new HealthCheckOptions
 
 app.MapControllers();
 app.MapGraphQL().RequireAuthorization(); // tenant-scoped like everything else - derives tenant from the caller's JWT, same as any other protected endpoint
+
+// Unlike 05-report-jobs' own Hangfire dashboard (deliberately left wide open there, documented as
+// "local demo project, not production"), this one is actually behind real authentication, since
+// this project has real auth to use. RequireAuthorization() means a valid JWT bearer token is
+// required - a real improvement over wide-open, but an honest, partial one: a plain browser visit
+// to /hangfire has no bearer token to attach and will 401, since JWT bearer auth isn't itself a
+// browser-session login flow. Reaching it in practice means a tool that can attach the header
+// (curl, Postman, an API client), not a bare browser tab.
+app.MapHangfireDashboard("/hangfire").RequireAuthorization();
 
 app.Run();
 

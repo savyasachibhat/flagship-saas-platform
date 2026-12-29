@@ -38,7 +38,7 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next)
     // one - /api/webhooks is Stripe calling back server-to-server, with no JWT and no tenant
     // header of any kind; see BillingWebhookService's own doc comment for how that lookup stays
     // safe without a resolved tenant.
-    private static readonly string[] TenantExemptPathPrefixes = ["/health", "/swagger", "/api/tenants", "/api/webhooks"];
+    private static readonly string[] TenantExemptPathPrefixes = ["/health", "/swagger", "/api/tenants", "/api/webhooks", "/hangfire"];
 
     // Pre-authentication endpoints - see this class's own doc comment for why these still trust
     // the header instead of a JWT claim.
