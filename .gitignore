@@ -1,0 +1,20 @@
+# .NET
+bin/
+obj/
+*.user
+*.db
+*.db-*
+
+# Node / Angular (frontend, added later)
+node_modules/
+dist/
+.angular/
+
+# Secrets - never commit real values
+appsettings.*.local.json
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db

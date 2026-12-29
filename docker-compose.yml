@@ -1,0 +1,22 @@
+# Local dev stack for the search feature specifically - SQL Server LocalDB (what the API uses
+# by default for everything else) isn't containerized here, only Elasticsearch, since that's the
+# one dependency this project doesn't already have a local story for.
+#
+# NOT RUN - no Docker on the machine this was written on (see README.md's "Full-text search"
+# section). The API's SqlLikeTicketSearchIndex (the default, used when Elasticsearch:Uri is
+# unset) needs none of this - this compose file only matters once you want to actually exercise
+# ElasticsearchTicketSearchIndex for real.
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false" # local dev only - never disable security like this for anything reachable outside localhost
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+
+volumes:
+  elasticsearch-data:

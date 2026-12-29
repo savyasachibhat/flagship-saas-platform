@@ -1,0 +1,8 @@
+bin/
+obj/
+*.user
+.vs/
+
+# Local-disk attachment storage (IAttachmentStorage's default, no-setup-needed implementation)
+# and local report-export output, same convention as this portfolio's other projects.
+**/App_Data/
