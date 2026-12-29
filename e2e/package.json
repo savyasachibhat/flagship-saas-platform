@@ -1,0 +1,12 @@
+{
+  "name": "supporthub-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright end-to-end suite - drives a real browser against the real running app (frontend + backend), not a mocked HTTP layer or the backend's own WebApplicationFactory test host.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0"
+  }
+}

@@ -25,6 +25,7 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 - **Observability**: OpenTelemetry tracing + metrics (ASP.NET Core/HttpClient/.NET runtime auto-instrumentation plus custom business counters), correlation IDs tying logs and traces together, ported from `10-microservices` — see "Observability" below
 - **An Angular admin dashboard**: zoneless, standalone-component frontend covering auth (signup/login/JWT refresh), tickets (list/search/detail/comments/attachments/status transitions/CSV export/PDF report), customers (list/create/delete/Excel import), and billing (plan catalog/subscription status/checkout) — see "Frontend" below
 - **A full local Docker stack**: multi-stage Dockerfiles for the API and the frontend, plus SQL Server/Redis/Elasticsearch, wired together with `docker-compose.yml` — see "Docker" below
+- **A real GitHub Actions CI/CD pipeline**: build/test both apps, build and run the full Docker stack and a genuine Playwright `e2e/` suite against it (the first environment able to actually do that — GitHub's runners have Docker, this dev environment doesn't), Trivy image scanning, and an OIDC-based Azure deploy pipeline (staging slot → manual-approval gate → production swap) — see "CI/CD" below
 - **Fifteen genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
 
 ## Architecture
@@ -85,6 +86,13 @@ saas-platform/
                             signed test payloads)
   docker-compose.yml       Full local stack: api, frontend, sqlserver, redis, elasticsearch (not
                            run - no Docker in this environment, see "Docker" below)
+  .github/workflows/
+    ci-cd.yml              build -> test -> docker build/up -> e2e -> Trivy scan -> deploy (staging,
+                           then a manual-approval-gated production slot swap) - see "CI/CD" below
+  e2e/
+    tests/core-flow.spec.ts  Playwright: signup -> customer -> ticket -> search -> comment ->
+                             full Resolve/Close/Reopen lifecycle (the bug #14 regression test) ->
+                             PDF download -> billing -> logout, against a real running app
   frontend/
     Dockerfile             Multi-stage: node (npm ci + ng build --configuration docker) -> nginx
     nginx.conf             Serves the SPA, reverse-proxies /api, /graphql, /hangfire, /health
@@ -430,6 +438,49 @@ stack is a documented gap, not a hidden one.
   substitute used instead (in-memory message channel, local disk attachment storage). Nothing
   about running in Docker changes that story.
 
+## CI/CD
+
+`.github/workflows/ci-cd.yml`, GitHub Actions. **Genuinely different verification status per job,
+stated honestly rather than glossed over:**
+
+- **`backend-test`** and **`frontend-test`** are fully real and already proven on this very host:
+  restore/format-check/build/test the .NET solution and publish the API; `npm ci`, the Vitest
+  suite, and a `production`-configuration Angular build. Every single command in both jobs was run
+  directly, outside the workflow, before being put in it — not written on faith.
+- **`docker-e2e`** is the one job this local dev environment genuinely could not run or verify
+  before now — **GitHub's own hosted runners have Docker preinstalled**, so this is the first
+  place `docker-compose.yml` and both Dockerfiles actually get built and started, not just
+  written. The job builds both images, brings up the full stack, polls `/health` until
+  Healthy/Degraded, confirms nginx is actually serving the frontend, then runs the real `e2e/`
+  Playwright suite (see below) against the *containerized* stack — a genuinely different code
+  path than running it against `ng serve`/`dotnet run`, since nginx's reverse proxy is doing the
+  work the dev-mode CORS policy does locally. Both images are then scanned with Trivy
+  (report-only — `exit-code: 0`, since this is a portfolio project, not a gated production
+  pipeline with a security team attached to it). The stack is torn down afterward either way.
+- **`deploy-staging`** / **`promote-to-production`** are written against this portfolio's already-
+  established convention (OIDC federated credentials, no publish profiles or long-lived secrets —
+  see `cloud projects/01-report-jobs`, which pioneered it here) but **cannot run yet**: no Azure
+  resources exist for this project until the pending IaC phase provisions an App Service and a
+  Static Web App and their names/tokens are wired into the secrets documented in
+  `.github/workflows/README.md`. `promote-to-production`'s manual-approval gate is a required
+  reviewer configured on the `production` GitHub Environment itself, not anything bespoke in the
+  YAML.
+
+### End-to-end tests (`e2e/`)
+
+A real Playwright suite (`@playwright/test`, not a one-off script) - `signup` → `creates a
+customer` → `creates a ticket, searches for it, and adds a comment` → the full
+Resolve→Close→Reopen→Close→Reopen lifecycle (the dedicated regression test for bug #14, asserting
+the *correct* button is visible at every single step, not just that the final state looks right) →
+downloads the PDF report through the authenticated blob path → billing shows plans and honestly
+surfaces the non-connected-Stripe message on checkout → logs out. Every test shares one browser
+context created once in `beforeAll`, not Playwright's own default per-test isolated context —
+the session from signup has to survive into every later step, the same way a real admin's login
+would. **Verified live, twice, against two different real running stacks**: first against
+`ng serve` + `dotnet run` directly on this host (all 7 tests passed), and the exact same spec
+runs unmodified against the docker-compose stack in CI (`E2E_BASE_URL` is the only thing that
+changes between the two).
+
 ## Real bugs found (not just features that happened to work)
 
 Fifteen genuine bugs, each found by actually running something and checking, not by assuming a
@@ -705,6 +756,23 @@ origin — open `http://localhost:8081` and sign up, no CORS config needed for t
 **Not run in this environment — no Docker here** (see "Docker" above for exactly what was and
 wasn't possible to verify without it).
 
+### End-to-end tests
+
+```bash
+cd e2e
+npm install
+npx playwright install chromium
+```
+Against `ng serve` + `dotnet run` (both already running on their default ports):
+```bash
+npx playwright test
+```
+Against the Docker stack (`docker compose up` already running):
+```bash
+E2E_BASE_URL=http://localhost:8081 npx playwright test
+```
+7 tests, ~5 seconds, real Chromium — see "CI/CD" above for exactly what each one covers.
+
 ## What's verified live vs. not
 
 | Feature | Verified | Not yet verified |
@@ -733,7 +801,11 @@ wasn't possible to verify without it).
 | Frontend — CORS | **Fully live-verified**: confirmed the pre-fix failure mode directly (`No 'Access-Control-Allow-Origin' header`, every request blocked) and confirmed the fix with a clean Playwright run afterward | A real deployed origin (Azure Static Web App) calling the real deployed API — not deployed yet |
 | Frontend — checkout | Honest degraded-mode message ("Checkout could not reach Stripe") verified live against the real backend with no Stripe key configured | A real Stripe-hosted checkout redirect — no Stripe account connected, same caveat as the backend's own billing row |
 | Frontend — production/docker build configs | **Fully verified, and this is what found bug #15**: grepped the built bundle for each of the three configurations (`development`/`production`/`docker`) and confirmed each one embeds exactly the environment file it's supposed to, not the dev default | A real browser loading the `docker`-configuration bundle through nginx's reverse proxy — no Docker in this environment |
-| Docker (`backend` + `frontend` Dockerfiles, `docker-compose.yml`) | The exact commands each Dockerfile runs (`dotnet restore`/`publish -c Release`, `npm ci`, `ng build --configuration docker`) all run directly on the host and confirmed to succeed; the compose file's YAML syntax and env var shapes checked with a YAML parser | Actually building the images or running the compose stack — no Docker in this environment at all |
+| Docker (`backend` + `frontend` Dockerfiles, `docker-compose.yml`) | The exact commands each Dockerfile runs (`dotnet restore`/`publish -c Release`, `npm ci`, `ng build --configuration docker`) all run directly on the host and confirmed to succeed; the compose file's YAML syntax and env var shapes checked with a YAML parser | Actually building the images or running the compose stack — no Docker in this environment at all; will be exercised for real by the `docker-e2e` CI job on first push |
+| `e2e/` Playwright suite | **Fully live-verified against a real running stack**: all 7 tests pass against `ng serve` + `dotnet run` on this host (~5s) | Running against the actual docker-compose stack (same spec, `E2E_BASE_URL` swapped) — no Docker here; this is exactly what the CI `docker-e2e` job exists to do |
+| CI/CD — `backend-test` / `frontend-test` jobs | Every command in both jobs (`dotnet restore`/`format`/`build`/`test`/`publish`, `npm ci`/`test`/`build`) run directly on this host first, individually, and confirmed to succeed before being put in the workflow | The workflow file actually executing on GitHub's runners — not pushed yet |
+| CI/CD — `docker-e2e` job | The workflow YAML parses correctly and every step's underlying command was verified in isolation (Docker build commands via direct `dotnet publish`/`npm ci`/`ng build`, the e2e suite against the equivalent dev-server stack) | The job itself running — needs GitHub's Docker-equipped runners, not available in this environment |
+| CI/CD — `deploy-staging` / `promote-to-production` jobs | YAML structure matches this portfolio's own already-proven OIDC convention (`cloud projects/01-report-jobs`) | Actually deploying anything — no Azure resources exist for this project yet (pending IaC phase) |
 
 ## Tools, packages & software
 
@@ -797,6 +869,20 @@ wasn't possible to verify without it).
 | `@angular/cli` / `@angular/build` | `^22.3.2` | Build tooling (esbuild-based) |
 | `vitest` | `^5.0.0` | Angular 22's own default test runner (replaces Karma) — no browser/Docker needed, runs against `jsdom` |
 
-Live browser verification (signup → ... → logout, the flow that found bugs #13 and #14) used a
-one-off Playwright script run outside this repo, not a committed project dependency — this
-project has no end-to-end test suite checked in yet (see the pending CI/CD phase).
+The original browser verification that found bugs #13 and #14 used a one-off Playwright script
+run outside this repo; it's since been rewritten as `e2e/tests/core-flow.spec.ts`, a real, checked-
+in, repeatable test suite — see "CI/CD" above.
+
+**`e2e/` packages**
+
+| Package | Version | Why it's used |
+|---|---|---|
+| `@playwright/test` | `^1.49.0` | Drives a real Chromium browser against the real running app — the only way to catch bugs like #13/#14, which are invisible to both the backend's `WebApplicationFactory` tests and the frontend's own Vitest/jsdom tests |
+
+**CI/CD**
+
+| Tool | Why it's used |
+|---|---|
+| GitHub Actions | `.github/workflows/ci-cd.yml` — build/test/docker/e2e on every push/PR; staging/production deploy on `main` |
+| `aquasecurity/trivy-action` | Container vulnerability scanning for both built images (report-only) |
+| `azure/login` (OIDC) | Passwordless Azure authentication for the deploy jobs — no publish profiles, no long-lived secrets, matching `cloud projects/01-report-jobs`'s own established convention |

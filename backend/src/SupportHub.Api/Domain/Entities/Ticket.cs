@@ -53,7 +53,7 @@ public sealed class Ticket : AggregateRoot<TicketId>, ITenantScoped, ISoftDeleta
     public IReadOnlyList<TicketAttachment> Attachments => _attachments.AsReadOnly();
 
     private Ticket() { } // EF Core - materializes via reflection, never runs app code, so the
-                          // invariants below only apply to tickets created through Open()
+                         // invariants below only apply to tickets created through Open()
 
     public static Ticket Open(TenantId tenantId, CustomerId customerId, string subject, string description, TicketPriority priority)
     {

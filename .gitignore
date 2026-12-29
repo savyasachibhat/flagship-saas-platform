@@ -10,6 +10,12 @@ node_modules/
 dist/
 .angular/
 
+# Playwright (e2e/, added later)
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
 # Secrets - never commit real values
 appsettings.*.local.json
 .env
