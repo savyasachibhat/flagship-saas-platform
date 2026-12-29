@@ -3,13 +3,14 @@ using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Application.Billing.Events;
 using SupportHub.Api.Domain.Entities.Billing;
 using SupportHub.Api.Domain.Entities.Messaging;
+using SupportHub.Api.Infrastructure.Observability;
 using SupportHub.Api.Infrastructure.Persistence;
 using Stripe;
 using Stripe.Checkout;
 
 namespace SupportHub.Api.Application.Billing;
 
-public class BillingWebhookService(SupportHubDbContext db)
+public class BillingWebhookService(SupportHubDbContext db, SupportHubMetrics metrics)
 {
     /// <summary>
     /// Applies a verified Stripe event to the matching tenant's subscription. Safe to call twice
@@ -59,6 +60,7 @@ public class BillingWebhookService(SupportHubDbContext db)
                     Payload = JsonSerializer.Serialize(outboxEvent),
                     CorrelationId = stripeEvent.Id,
                 });
+                metrics.RecordSubscriptionActivated(subscription.PlanName);
             }
         }
 

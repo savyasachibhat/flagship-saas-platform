@@ -5,6 +5,7 @@ using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Authorization;
 using SupportHub.Api.Domain.Entities;
 using SupportHub.Api.Domain.ValueObjects;
+using SupportHub.Api.Infrastructure.Observability;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Infrastructure.Storage;
 using SupportHub.Api.Models.Dtos;
@@ -15,7 +16,8 @@ namespace SupportHub.Api.Controllers;
 [Route("api/tickets")]
 [Authorize]
 public class TicketsController(
-    SupportHubDbContext db, ICurrentTenantService currentTenant, IAttachmentStorage attachmentStorage, ITicketSearchIndex searchIndex)
+    SupportHubDbContext db, ICurrentTenantService currentTenant, IAttachmentStorage attachmentStorage, ITicketSearchIndex searchIndex,
+    SupportHubMetrics metrics)
     : ControllerBase
 {
     private static TicketResponse ToResponse(Ticket t) => new(
@@ -81,6 +83,7 @@ public class TicketsController(
         db.Tickets.Add(ticket);
         await db.SaveChangesAsync(cancellationToken);
         await searchIndex.IndexAsync(ticket, cancellationToken);
+        metrics.RecordTicketCreated();
 
         return CreatedAtAction(nameof(GetById), new { id = ticket.Id.Value }, ToResponse(ticket));
     }
@@ -131,7 +134,7 @@ public class TicketsController(
 
     [HttpPost("{id:guid}/close")]
     public Task<ActionResult<TicketResponse>> Close(Guid id, CancellationToken cancellationToken) =>
-        ApplyTransition(id, ticket => ticket.Close(), cancellationToken);
+        ApplyTransition(id, ticket => { ticket.Close(); metrics.RecordTicketClosed(); }, cancellationToken);
 
     [HttpPost("{id:guid}/reopen")]
     public Task<ActionResult<TicketResponse>> Reopen(Guid id, CancellationToken cancellationToken) =>

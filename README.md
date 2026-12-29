@@ -22,6 +22,7 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 - **Billing**: real Stripe Checkout + webhook signature verification + a retry/circuit-breaker/timeout resilience pipeline, ported from `08-payments-webhooks` and adapted to a per-tenant plan-upgrade flow — see "Billing" below
 - **Redis distributed caching**: cache-aside over the hottest read path in the API (tenant-by-slug resolution) and the plan catalog, deliberately **not** applied to ticket search (genuinely volatile data) — ported from `04-url-shortener-caching`, see "Caching" below
 - **Queues and background jobs**: the outbox pattern + a message bus (Azure Service Bus, ready to connect, with a fully functional in-memory default) for subscription-activated welcome notifications, ported from `10-microservices`; a Hangfire recurring job (daily tenant digest), a deliberately different tool than the existing `TicketEscalationSweepService` timer loop — see "Queues and background jobs" below
+- **Observability**: OpenTelemetry tracing + metrics (ASP.NET Core/HttpClient/.NET runtime auto-instrumentation plus custom business counters), correlation IDs tying logs and traces together, ported from `10-microservices` — see "Observability" below
 - **Twelve genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
 
 ## Architecture
@@ -58,6 +59,7 @@ saas-platform/
                             IDistributedCache), CacheResiliencePipeline (see bugs #9-10)
         Messaging/         OutboxDispatcher, SubscriptionEventConsumer, InMemoryMessageChannel /
                             AzureServiceBusSubscriptionEventPublisher
+        Observability/     SupportHubMetrics (OpenTelemetry custom business counters)
         Storage/           IAttachmentStorage - local disk (default) / Azure Blob
         ImportExport/      CustomerExcelImporter (ClosedXML), TicketCsvExporter (hand-written)
         Pdf/               TicketReportPdfGenerator (QuestPDF)
@@ -67,7 +69,8 @@ saas-platform/
                             see bugs #11-12)
       GraphQL/             Query, Types/ - read-only, alongside the REST API, RequireAuthorization()
       Controllers/         Tenants, Auth, Customers, Tickets, Notifications, Billing, Webhooks
-      Middleware/          TenantResolutionMiddleware - header pre-auth, JWT claim once authenticated
+      Middleware/          TenantResolutionMiddleware - header pre-auth, JWT claim once authenticated;
+                            CorrelationIdMiddleware - runs first, ties logs + traces together
       Migrations/          EF Core migrations (InitialCreate, AddBilling, AddOutbox) - not
                             EnsureCreated(), see bug #6 below
     tests/SupportHub.Tests/
@@ -75,7 +78,8 @@ saas-platform/
       Infrastructure/      MultiTenancyIsolationTests, AuditAndDomainEventTests (Sqlite)
       Integration/         Full HTTP-level tests via WebApplicationFactory, incl. AuthTests, BillingTests,
                             MessagingTests (outbox->bus->consumer end to end), TenantDigestJobTests,
-                            TestAuthHelper, StripeTestEvents (genuine Stripe-signed test payloads)
+                            CorrelationIdTests, TestAuthHelper, StripeTestEvents (genuine Stripe-
+                            signed test payloads)
   docker-compose.yml       Elasticsearch, for the search feature specifically (not run - no Docker)
 ```
 
@@ -291,6 +295,35 @@ entirely - same reasoning as `05-report-jobs` testing its own job classes direct
 logic is what's worth proving, not Hangfire's ability to eventually call a method, and a real
 `Cron.Daily` schedule would make a test wait a day.
 
+## Observability
+
+Ported from `10-microservices`, where the same tracing + metrics shape is already proven across
+all 5 services:
+
+- **OpenTelemetry tracing** - `AddAspNetCoreInstrumentation()` + `AddHttpClientInstrumentation()`
+  auto-instrument every incoming request and every outbound HTTP call (Stripe, Redis via its own
+  client, etc.) with real distributed-tracing spans, no manual span creation needed for the common
+  case. OTLP export only turns on once `OpenTelemetry:OtlpEndpoint` is actually configured (same
+  "ready to connect, not pre-connected" pattern as every other optional integration here); a
+  console exporter is an opt-in local-dev convenience.
+- **OpenTelemetry metrics** - ASP.NET Core/HttpClient/.NET runtime auto-instrumentation (request
+  rates, GC, thread pool, exception counts) plus `SupportHubMetrics`, custom business counters on
+  the events that actually matter: tickets created/closed/escalated, checkouts created,
+  subscriptions activated, outbox publish successes/failures. "Requests per second" doesn't tell
+  you "are tenants actually using the product" - these do.
+- **Correlation IDs** (`CorrelationIdMiddleware`) - every request gets an `X-Correlation-Id`
+  (round-tripped if the caller sent one, freshly minted otherwise), pushed into Serilog's log
+  context alongside the real OpenTelemetry trace id. A single request's logs and traces can be
+  tied together by either value.
+
+**Verified live, with a real console exporter, not just "it compiles":** ran the app with
+`OpenTelemetry:UseConsoleExporter=true` and confirmed genuine `Activity` spans print to the
+console for real HTTP requests (correct `service.name`, `http.route`, status code, and a real W3C
+trace id) - then sent a request with a custom `X-Correlation-Id` header and confirmed the exact
+same request's log line carries both that correlation id *and* the matching real trace id,
+proving logs and traces are genuinely correlated, not just two independent identifiers that
+happen to both exist.
+
 ## Real bugs found (not just features that happened to work)
 
 Twelve genuine bugs, each found by actually running something and checking, not by assuming a
@@ -459,13 +492,14 @@ in-memory message channel is used instead, fully functional, not a disabled mode
 (`POST /api/auth/login`) to get a JWT for every other endpoint. Swagger (with a "paste your access
 token" Bearer auth box) at `/swagger`, GraphQL (Banana Cake Pop IDE) at `/graphql`, the Hangfire
 dashboard (needs the same bearer token attached - see "Queues and background jobs" above) at
-`/hangfire`, in the browser.
+`/hangfire`, in the browser. Set `OpenTelemetry:UseConsoleExporter` to `true` to see real trace
+spans printed to the console for every request.
 
 ```bash
 cd backend/tests/SupportHub.Tests
 dotnet test
 ```
-62 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
+64 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
 tests for multi-tenancy/audit/domain-event behavior, and full HTTP-level integration tests
 (`WebApplicationFactory`, in-memory database, `AddDistributedMemoryCache()` instead of Redis,
 `UseInMemoryStorage()` for Hangfire) covering every feature above plus the full auth flow
@@ -474,11 +508,11 @@ the full billing flow (checkout, idempotency, genuinely Stripe-signed webhook de
 invalid-signature rejection, duplicate-event dedup, and the `TenantAdmin`-only enforcement on
 checkout), the two caching proofs (deleting the underlying row right after the first call and
 confirming a second call still succeeds from cache), the full outbox → dispatcher → in-memory bus
-→ consumer → notification pipeline (polled for, since it's now genuinely asynchronous), and
+→ consumer → notification pipeline (polled for, since it's now genuinely asynchronous),
 `TenantDigestJob.RunAsync()` called directly (bypassing Hangfire's scheduler, same reasoning as
-`05-report-jobs`), including file upload/download byte-for-byte round-tripping, CSV quoting, Excel
-import error handling, real PDF generation, real notification delivery, and the GraphQL DI-scope
-fix.
+`05-report-jobs`), and the correlation id header round-trip, including file upload/download
+byte-for-byte round-tripping, CSV quoting, Excel import error handling, real PDF generation, real
+notification delivery, and the GraphQL DI-scope fix.
 
 To exercise checkout against a *real* Stripe account: create a free test-mode account, set
 `Stripe:SecretKey`/`Stripe:WebhookSecret` (via user secrets, not `appsettings.json`), and use the
@@ -506,6 +540,9 @@ to forward real webhook events to this running app locally.
 | Caching — resilience when Redis is unreachable | **Fully live-verified, and this is what found bugs #9-10**: ran the real app with zero Redis anywhere in this environment, confirmed `register`/`login` crashed with a real `RedisConnectionException` before the fix, confirmed the fix survives (register/login succeed in low single-digit seconds, then under 200ms once the circuit opens) after it | A real Redis instance actually serving cached data end-to-end — no Redis/Docker in this environment, only the fail-safe-when-absent path was exercised live |
 | Outbox → message bus → consumer pipeline | **Fully end to end**: a dedicated test runs a real checkout + a genuinely Stripe-signed webhook, then polls `/api/notifications` until the welcome message appears, proving the whole chain actually delivers through the in-memory bus | The real Azure Service Bus implementation — no Azure Service Bus namespace connected in this environment, same category as Elasticsearch/Azure Blob |
 | Hangfire (dashboard, recurring job registration, startup against real SQL Server) | **Fully live-verified, and this is what found bugs #11-12**: ran the real app against real SQL Server LocalDB from a fresh database, confirmed the dashboard 401s without a JWT and 200s with one, confirmed the recurring job is genuinely registered in SQL Server storage (`/hangfire/recurring`) | A real `Cron.Daily` firing on its own schedule - `TenantDigestJob.RunAsync()` is verified directly instead, which is what actually proves the job's own logic |
+| OpenTelemetry tracing | **Fully live-verified**: ran the app with a real console exporter and confirmed genuine `Activity` spans print for real HTTP requests, with correct `service.name`/`http.route`/status code and a real W3C trace id | OTLP export to a real collector (Jaeger, Azure Monitor, etc.) — no collector running in this environment |
+| OpenTelemetry metrics | Runtime instrumentation confirmed live (real `dotnet.exceptions` counts observed reacting to the Redis circuit-breaker activity); business counters (`SupportHubMetrics`) are exercised by every ticket/billing test but not independently asserted on | The periodic metrics console/OTLP export itself (default ~60s flush interval) — not waited out live in this environment |
+| Correlation IDs | **Fully live-verified**: sent a custom `X-Correlation-Id`, confirmed it round-trips in the response header, and confirmed that exact request's log line carries both that correlation id and the real matching OpenTelemetry trace id | — |
 
 ## Tools, packages & software
 
@@ -543,6 +580,9 @@ to forward real webhook events to this running app locally.
 | `Microsoft.Extensions.Resilience` | `11.1.0` | Non-HTTP Polly resilience pipeline (circuit breaker + timeout) for cache operations |
 | `Azure.Messaging.ServiceBus` | `7.21.0` | Official Azure Service Bus SDK — real message publishing/consumption |
 | `Hangfire.AspNetCore` / `Hangfire.SqlServer` / `Hangfire.InMemory` | `1.8.25` / `1.8.25` / `1.0.0` | Recurring job scheduler, dashboard, SQL Server-backed storage (in-memory for tests) |
+| `OpenTelemetry.Extensions.Hosting` | `1.22.0` | OpenTelemetry SDK wiring (`AddOpenTelemetry()`) |
+| `OpenTelemetry.Instrumentation.AspNetCore` / `.Http` / `.Runtime` | `1.22.0` each | Auto-instrumentation for incoming requests, outbound HTTP calls, and .NET runtime metrics |
+| `OpenTelemetry.Exporter.OpenTelemetryProtocol` / `.Console` | `1.22.0` each | OTLP export (ready to connect) / console export (local-dev opt-in) |
 
 **Backend testing packages**
 

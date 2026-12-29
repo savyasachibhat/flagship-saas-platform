@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SupportHub.Api.Infrastructure.Observability;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Infrastructure.Tenancy;
 
@@ -12,7 +13,7 @@ namespace SupportHub.Api.Infrastructure.BackgroundJobs;
 /// seconds - short here specifically so the behavior is actually observable while running the
 /// API locally for a demo, not something that would need hours of real wall-clock time to see.
 /// </summary>
-public sealed class TicketEscalationSweepService(IServiceScopeFactory scopeFactory, ILogger<TicketEscalationSweepService> logger)
+public sealed class TicketEscalationSweepService(IServiceScopeFactory scopeFactory, SupportHubMetrics metrics, ILogger<TicketEscalationSweepService> logger)
     : BackgroundService
 {
     private static readonly TimeSpan SweepInterval = TimeSpan.FromSeconds(60);
@@ -54,7 +55,12 @@ public sealed class TicketEscalationSweepService(IServiceScopeFactory scopeFacto
             var now = DateTime.UtcNow;
             foreach (var ticket in openTickets)
             {
+                var priorityBefore = ticket.Priority;
                 ticket.EscalateIfOverdue(now);
+                if (ticket.Priority != priorityBefore)
+                {
+                    metrics.RecordTicketEscalated();
+                }
             }
 
             await db.SaveChangesAsync(cancellationToken);

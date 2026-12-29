@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Domain.Entities.Billing;
 using SupportHub.Api.Domain.ValueObjects;
+using SupportHub.Api.Infrastructure.Observability;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Models.Dtos;
 
@@ -10,7 +11,7 @@ namespace SupportHub.Api.Application.Billing;
 
 public class PlanNotFoundException(int planId) : Exception($"Plan {planId} does not exist.");
 
-public class BillingCheckoutService(SupportHubDbContext db, IStripeCheckoutClient stripeClient)
+public class BillingCheckoutService(SupportHubDbContext db, IStripeCheckoutClient stripeClient, SupportHubMetrics metrics)
 {
     /// <summary>
     /// Creates a pending subscription attempt and a Stripe Checkout Session for it. Safe to call
@@ -47,6 +48,7 @@ public class BillingCheckoutService(SupportHubDbContext db, IStripeCheckoutClien
         var session = await stripeClient.CreateSessionAsync(subscription, idempotencyKey, cancellationToken);
         subscription.StripeCheckoutSessionId = session.SessionId;
         await db.SaveChangesAsync(cancellationToken);
+        metrics.RecordCheckoutCreated(plan.Name);
 
         var response = new CheckoutResponse(subscription.Id, session.CheckoutUrl, session.SessionId);
 

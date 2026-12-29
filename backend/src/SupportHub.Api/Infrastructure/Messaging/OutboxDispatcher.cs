@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Application.Billing.Events;
+using SupportHub.Api.Infrastructure.Observability;
 using SupportHub.Api.Infrastructure.Persistence;
 
 namespace SupportHub.Api.Infrastructure.Messaging;
@@ -12,7 +13,7 @@ namespace SupportHub.Api.Infrastructure.Messaging;
 /// solves). Retries indefinitely on failure rather than giving up after N attempts - there's no
 /// "poison payload" failure mode on the producer side, only "the broker isn't reachable yet."
 /// </summary>
-public sealed class OutboxDispatcher(IServiceScopeFactory scopeFactory, ILogger<OutboxDispatcher> logger) : BackgroundService
+public sealed class OutboxDispatcher(IServiceScopeFactory scopeFactory, SupportHubMetrics metrics, ILogger<OutboxDispatcher> logger) : BackgroundService
 {
     // Overridable so tests don't need to wait multiple real seconds for the outbox to drain.
     public static TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(2);
@@ -58,12 +59,14 @@ public sealed class OutboxDispatcher(IServiceScopeFactory scopeFactory, ILogger<
                 }
 
                 message.PublishedAtUtc = DateTime.UtcNow;
+                metrics.RecordOutboxPublished();
                 logger.LogInformation("Outbox message {MessageId} ({EventType}) published after {Attempts} attempt(s)", message.Id, message.EventType, message.Attempts + 1);
             }
             catch (Exception ex)
             {
                 message.Attempts++;
                 message.LastError = ex.Message;
+                metrics.RecordOutboxPublishFailure();
 
                 if (message.Attempts >= AttemptsBeforeLoudLogging)
                 {

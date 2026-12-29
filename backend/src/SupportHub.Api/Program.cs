@@ -5,6 +5,9 @@ using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Hangfire;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using Polly;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Application.Billing;
@@ -18,6 +21,7 @@ using SupportHub.Api.Infrastructure.Identity.Options;
 using SupportHub.Api.Infrastructure.Messaging;
 using SupportHub.Api.Infrastructure.Messaging.Options;
 using SupportHub.Api.Infrastructure.Notifications;
+using SupportHub.Api.Infrastructure.Observability;
 using SupportHub.Api.Infrastructure.Payments;
 using SupportHub.Api.Infrastructure.Payments.Options;
 using SupportHub.Api.Infrastructure.Persistence;
@@ -44,7 +48,7 @@ builder.Host.UseSerilog((context, services, loggerConfig) =>
         .MinimumLevel.Override("Microsoft.AspNetCore", Serilog.Events.LogEventLevel.Warning)
         .MinimumLevel.Override("Microsoft.EntityFrameworkCore", Serilog.Events.LogEventLevel.Warning)
         .WriteTo.Console(
-            outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] [{ServiceName}] {Message:lj}{NewLine}{Exception}");
+            outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] [{ServiceName}] [Corr:{CorrelationId}] [Trace:{TraceId}] {Message:lj}{NewLine}{Exception}");
 });
 
 var isTesting = builder.Environment.IsEnvironment("Testing");
@@ -75,6 +79,51 @@ if (!isTesting)
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddControllers()
     .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
+
+// OpenTelemetry - ready to connect, not pre-connected, same pattern as every other optional
+// integration here: OTLP export only turns on once an endpoint is actually configured, and the
+// console exporter is an opt-in local-dev convenience. Ported from 10-microservices, where the
+// same tracing+metrics shape is proven across all 5 services.
+var otlpEndpoint = builder.Configuration["OpenTelemetry:OtlpEndpoint"];
+var useConsoleExporter = builder.Configuration.GetValue<bool>("OpenTelemetry:UseConsoleExporter");
+builder.Services.AddMetrics();
+builder.Services.AddSingleton<SupportHubMetrics>();
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(r => r.AddService("SupportHub.Api"))
+    .WithTracing(tracing =>
+    {
+        tracing
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation();
+
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+        {
+            tracing.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
+        }
+
+        if (useConsoleExporter)
+        {
+            tracing.AddConsoleExporter();
+        }
+    })
+    .WithMetrics(metrics =>
+    {
+        metrics
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddRuntimeInstrumentation()
+            .AddMeter(SupportHubMetrics.MeterName);
+
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+        {
+            metrics.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
+        }
+
+        if (useConsoleExporter)
+        {
+            metrics.AddConsoleExporter();
+        }
+    });
 
 // Scoped: one CurrentTenantService/CurrentUserService instance per request, set once by
 // TenantResolutionMiddleware and read by SupportHubDbContext's global query filters and
@@ -427,6 +476,7 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
+app.UseMiddleware<CorrelationIdMiddleware>();
 app.UseAuthentication();
 app.UseMiddleware<TenantResolutionMiddleware>();
 app.UseAuthorization();
