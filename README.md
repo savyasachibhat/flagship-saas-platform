@@ -31,6 +31,53 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 
 ## Architecture
 
+### Deployed topology
+
+```
+                         ┌───────────────────────────┐
+                         │   Browser (Angular SPA)    │
+                         └──────────────┬─────────────┘
+                                         │ HTTPS
+                     ┌───────────────────┴───────────────────┐
+                     │                                        │
+         Local / docker-compose:                   Deployed to Azure:
+         nginx (frontend container)                 Static Web App
+         reverse-proxies /api, /graphql,             (its own origin; CORS
+         /hangfire, /health - same origin,           wired via Cors:AllowedOrigins
+         no CORS needed                              - see bug #13)
+                     │                                        │
+                     └───────────────────┬────────────────────┘
+                                         ▼
+                      ┌──────────────────────────────────┐
+                      │        SupportHub.Api              │
+                      │      (ASP.NET Core, .NET 11)        │
+                      │  REST controllers · GraphQL (/graphql)
+                      │  Hangfire dashboard (/hangfire)     │
+                      │  Hosted services: OutboxDispatcher, │
+                      │  SubscriptionEventConsumer,         │
+                      │  TicketEscalationSweepService        │
+                      │  Deployed as a container (App        │
+                      │  Service + ACR - see bug #16)         │
+                      └───┬─────────┬─────────┬─────────┬───┘
+                          │         │         │         │
+              ┌───────────┘         │         │         └───────────┐
+              ▼                     ▼         ▼                     ▼
+      ┌──────────────┐      ┌─────────────┐ ┌───────────────┐ ┌───────────────┐
+      │  Azure SQL    │      │ Redis Cache │ │ Service Bus    │ │ Blob Storage   │
+      │ (SupportHubDb,│      │ (tenant-slug│ │ namespace +    │ │ (ticket        │
+      │  serverless)  │      │ + plan      │ │ queue (outbox  │ │  attachments)  │
+      │               │      │ catalog     │ │ → consumer)    │ │                │
+      │               │      │ cache-aside)│ │                │ │                │
+      └──────────────┘      └─────────────┘ └───────────────┘ └───────────────┘
+
+      Every connection string/secret above (plus the JWT signing key and both Stripe keys)
+      is written to a Key Vault and read back by the App Service via a
+      @Microsoft.KeyVault(...) app-setting reference, resolved through its own
+      system-assigned managed identity - never a raw secret in an app setting.
+```
+
+### Repository layout
+
 ```
 saas-platform/
   DEPLOY.md                Self-contained Azure deploy walkthrough - see "Infrastructure as Code" below
@@ -465,10 +512,12 @@ stated honestly rather than glossed over:**
   pipeline with a security team attached to it). The stack is torn down afterward either way.
 - **`deploy-staging`** / **`promote-to-production`** are written against this portfolio's already-
   established convention (OIDC federated credentials, no publish profiles or long-lived secrets —
-  see `cloud projects/01-report-jobs`, which pioneered it here) but **cannot run yet**: no Azure
-  resources exist for this project until the pending IaC phase provisions an App Service and a
-  Static Web App and their names/tokens are wired into the secrets documented in
-  `.github/workflows/README.md`. `promote-to-production`'s manual-approval gate is a required
+  see `cloud projects/01-report-jobs`, which pioneered it here) but **cannot run yet**: the IaC
+  (`infra/bicep`/`infra/terraform`, see "Infrastructure as Code" below) exists and validates clean,
+  but nothing has actually been deployed — no Azure account/`az` CLI in this environment. `DEPLOY.md`
+  is the walkthrough for provisioning the real App Service/Static Web App and wiring their
+  names/tokens into the secrets `.github/workflows/README.md` documents.
+  `promote-to-production`'s manual-approval gate is a required
   reviewer configured on the `production` GitHub Environment itself, not anything bespoke in the
   YAML.
 
