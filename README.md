@@ -33,6 +33,7 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 
 ```
 saas-platform/
+  DEPLOY.md                Self-contained Azure deploy walkthrough - see "Infrastructure as Code" below
   backend/
     src/SupportHub.Api/
       Domain/
@@ -513,6 +514,12 @@ plus one it added that wasn't originally planned (the registry — see below).
   talk to every origin except its own backend.
 - **A real deployment blocker, found by Terraform's schema validation, that Bicep's own more
   permissive validation let through silently** — see bug #16 below.
+
+**`DEPLOY.md`** (repo root) is the complete, self-contained walkthrough for actually running any
+of this against a real Azure subscription — tool installs, account setup, `az`/Bicep/Terraform
+commands in order, pushing the built image to the registry before the App Service can start, and
+wiring the CI/CD pipeline's OIDC secrets. Written for a personal machine with `az` CLI and Docker,
+neither of which exist in the environment this repo itself was built in.
 
 ## Real bugs found (not just features that happened to work)
 

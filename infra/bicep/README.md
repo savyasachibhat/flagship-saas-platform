@@ -20,7 +20,7 @@ CLI and no Azure account exist in this dev environment. `bicep build` catches sy
 mistakes, not logic mistakes that only show up at deploy time (a SKU combination Azure actually
 rejects, a region that doesn't support one of these resource types). Treat this as a strong first
 draft, not a guarantee - the first real `az deployment group create` is likely to surface at least
-one thing that needs a small fix. See `docs/DEPLOY.md` at the repo root for the full deploy
+one thing that needs a small fix. See `DEPLOY.md` at the repo root for the full deploy
 walkthrough once that's possible (a personal machine with `az` CLI installed).
 
 ## A real finding, not a hypothetical caveat
