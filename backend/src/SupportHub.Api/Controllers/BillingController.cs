@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Application.Billing;
 using SupportHub.Api.Authorization;
+using SupportHub.Api.Infrastructure.Caching;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Models.Dtos;
 
@@ -12,15 +13,29 @@ namespace SupportHub.Api.Controllers;
 [ApiController]
 [Route("api/billing")]
 [Authorize]
-public class BillingController(SupportHubDbContext db, ICurrentTenantService currentTenant, BillingCheckoutService checkoutService) : ControllerBase
+public class BillingController(
+    SupportHubDbContext db, ICurrentTenantService currentTenant, BillingCheckoutService checkoutService, ISubscriptionPlanCatalogCache planCache)
+    : ControllerBase
 {
+    private static readonly TimeSpan PlanCatalogCacheTtl = TimeSpan.FromMinutes(30);
+
     [HttpGet("plans")]
     public async Task<ActionResult<IReadOnlyList<PlanResponse>>> GetPlans(CancellationToken cancellationToken)
     {
+        // Cache-aside over effectively-static reference data (see ISubscriptionPlanCatalogCache's
+        // own doc comment) - no plan-management endpoint exists to invalidate against, so a TTL
+        // alone is the entire story here.
+        var cached = await planCache.GetAsync();
+        if (cached is not null)
+        {
+            return Ok(cached);
+        }
+
         var plans = await db.SubscriptionPlans
             .Select(p => new PlanResponse(p.Id, p.Name, p.Description, p.PriceInPaise, p.Currency, p.BillingPeriodLabel))
             .ToListAsync(cancellationToken);
 
+        await planCache.SetAsync(plans, PlanCatalogCacheTtl);
         return Ok(plans);
     }
 

@@ -2,6 +2,7 @@ using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Authorization;
 using SupportHub.Api.Domain.ValueObjects;
+using SupportHub.Api.Infrastructure.Caching;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Infrastructure.Tenancy;
 
@@ -29,6 +30,10 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next)
     public const string TenantSlugHeaderName = "X-Tenant-Slug";
     public const string UserNameHeaderName = "X-User-Name";
 
+    // Tenants have no update/rename endpoint - effectively immutable once created - so a TTL
+    // alone is a safe invalidation story with no explicit cache-busting needed anywhere.
+    private static readonly TimeSpan TenantCacheTtl = TimeSpan.FromMinutes(10);
+
     // Platform-level endpoints that run before any tenant exists, or that genuinely don't need
     // one - /api/webhooks is Stripe calling back server-to-server, with no JWT and no tenant
     // header of any kind; see BillingWebhookService's own doc comment for how that lookup stays
@@ -39,7 +44,8 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next)
     // the header instead of a JWT claim.
     private static readonly string[] AuthHeaderBasedPathPrefixes = ["/api/auth"];
 
-    public async Task InvokeAsync(HttpContext context, SupportHubDbContext db, CurrentTenantService currentTenant, CurrentUserService currentUser)
+    public async Task InvokeAsync(
+        HttpContext context, SupportHubDbContext db, CurrentTenantService currentTenant, CurrentUserService currentUser, ITenantLookupCache tenantCache)
     {
         if (TenantExemptPathPrefixes.Any(prefix => context.Request.Path.StartsWithSegments(prefix)))
         {
@@ -50,7 +56,7 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next)
         if (AuthHeaderBasedPathPrefixes.Any(prefix => context.Request.Path.StartsWithSegments(prefix)))
         {
             currentUser.Set(context.Request.Headers[UserNameHeaderName].FirstOrDefault() ?? "anonymous");
-            await ResolveFromHeaderAsync(context, db, currentTenant);
+            await ResolveFromHeaderAsync(context, db, currentTenant, tenantCache);
             return;
         }
 
@@ -77,7 +83,7 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next)
         await next(context);
     }
 
-    private async Task ResolveFromHeaderAsync(HttpContext context, SupportHubDbContext db, CurrentTenantService currentTenant)
+    private async Task ResolveFromHeaderAsync(HttpContext context, SupportHubDbContext db, CurrentTenantService currentTenant, ITenantLookupCache tenantCache)
     {
         var slug = context.Request.Headers[TenantSlugHeaderName].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(slug))
@@ -87,15 +93,31 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next)
             return;
         }
 
-        var tenant = await db.Tenants.FirstOrDefaultAsync(t => t.Slug == slug.ToLowerInvariant());
-        if (tenant is null)
+        var normalizedSlug = slug.ToLowerInvariant();
+
+        // Cache-aside: this lookup runs on every single pre-auth request (register/login/
+        // refresh/revoke/external-login), making it the hottest read path in the API.
+        var cached = await tenantCache.GetAsync(normalizedSlug);
+        Guid tenantGuid;
+        if (cached is not null)
         {
-            context.Response.StatusCode = StatusCodes.Status404NotFound;
-            await context.Response.WriteAsJsonAsync(new { error = $"No tenant found for slug '{slug}'." });
-            return;
+            tenantGuid = cached.Id;
+        }
+        else
+        {
+            var tenant = await db.Tenants.FirstOrDefaultAsync(t => t.Slug == normalizedSlug);
+            if (tenant is null)
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                await context.Response.WriteAsJsonAsync(new { error = $"No tenant found for slug '{slug}'." });
+                return;
+            }
+
+            tenantGuid = tenant.Id.Value;
+            await tenantCache.SetAsync(normalizedSlug, new CachedTenant(tenantGuid, normalizedSlug), TenantCacheTtl);
         }
 
-        currentTenant.Set(tenant.Id);
+        currentTenant.Set(new TenantId(tenantGuid));
         await next(context);
     }
 }

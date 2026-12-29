@@ -4,11 +4,13 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Polly;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Application.Billing;
 using SupportHub.Api.Application.Notifications;
 using SupportHub.Api.Authorization;
 using SupportHub.Api.Domain.Events;
+using SupportHub.Api.Infrastructure.Caching;
 using SupportHub.Api.Infrastructure.DomainEvents;
 using SupportHub.Api.Infrastructure.Identity;
 using SupportHub.Api.Infrastructure.Identity.Options;
@@ -212,6 +214,23 @@ builder.Services.AddDbContext<SupportHubDbContext>((sp, options) =>
 });
 
 builder.Services.Configure<StripeOptions>(builder.Configuration.GetSection(StripeOptions.SectionName));
+
+// AbortConnect=false (in the connection string, see appsettings.json) only stops the *initial*
+// connect from throwing at startup - it does NOT stop an individual cache operation from
+// throwing once actually attempted against an unreachable Redis (confirmed live - see
+// CacheResiliencePipeline's own doc comment for the real bug this caused). The resilience
+// pipeline below is what actually makes Redis being down safe to run with; both cache
+// implementations also catch and swallow failures as a defense-in-depth fallback.
+// CustomWebApplicationFactory swaps IDistributedCache for AddDistributedMemoryCache() in tests -
+// a real implementation with the same TTL semantics, no live Redis needed to run `dotnet test`.
+builder.Services.AddStackExchangeRedisCache(options =>
+{
+    options.Configuration = builder.Configuration.GetConnectionString("Redis");
+    options.InstanceName = "supporthub:";
+});
+builder.Services.AddResiliencePipeline(CacheResiliencePipelineNames.Default, CacheResiliencePipeline.Configure);
+builder.Services.AddScoped<ITenantLookupCache, DistributedTenantLookupCache>();
+builder.Services.AddScoped<ISubscriptionPlanCatalogCache, DistributedSubscriptionPlanCatalogCache>();
 
 builder.Services.AddHealthChecks()
     .AddDbContextCheck<SupportHubDbContext>("database")

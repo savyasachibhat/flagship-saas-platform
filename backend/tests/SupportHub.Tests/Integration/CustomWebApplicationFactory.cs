@@ -1,6 +1,9 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace SupportHub.Tests.Integration;
 
@@ -21,6 +24,15 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
                 ["TestDatabaseName"] = _testDatabaseName,
                 ["Stripe:WebhookSecret"] = TestWebhookSecret,
             });
+        });
+
+        // Swaps Redis for AddDistributedMemoryCache() - a real in-process IDistributedCache (same
+        // TTL semantics, same get/set/remove behavior), so the cache-aside logic under test is
+        // identical to what runs against real Redis. No live Redis needed to run `dotnet test`.
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IDistributedCache>();
+            services.AddDistributedMemoryCache();
         });
     }
 }

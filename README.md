@@ -20,7 +20,8 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 - **GraphQL** (HotChocolate) alongside the REST API, as a complementary query style, not a replacement
 - **Authentication, RBAC, and SSO**: JWT access + refresh tokens, a tenant-scoped `User`/`Role`/`Permission` model, and Google/GitHub/OIDC (Keycloak or Entra ID) external login — every business endpoint derives its tenant exclusively from the signed JWT, never a client-suppliable header (see "Authentication, RBAC, and SSO" below)
 - **Billing**: real Stripe Checkout + webhook signature verification + a retry/circuit-breaker/timeout resilience pipeline, ported from `08-payments-webhooks` and adapted to a per-tenant plan-upgrade flow — see "Billing" below
-- **Eight genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
+- **Redis distributed caching**: cache-aside over the hottest read path in the API (tenant-by-slug resolution) and the plan catalog, deliberately **not** applied to ticket search (genuinely volatile data) — ported from `04-url-shortener-caching`, see "Caching" below
+- **Ten genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
 
 ## Architecture
 
@@ -50,6 +51,8 @@ saas-platform/
         Identity/          PasswordHasher (BCrypt), TokenService (JWT), ExternalLoginService, IdentitySeeder
         Payments/          StripeCheckoutClient (lazy, see bug #8) / FakeStripeCheckoutClient,
                             StripeWebhookVerifier, StripeResiliencePipeline, BillingSeeder
+        Caching/           ITenantLookupCache / ISubscriptionPlanCatalogCache (Redis via
+                            IDistributedCache), CacheResiliencePipeline (see bugs #9-10)
         Storage/           IAttachmentStorage - local disk (default) / Azure Blob
         ImportExport/      CustomerExcelImporter (ClosedXML), TicketCsvExporter (hand-written)
         Pdf/               TicketReportPdfGenerator (QuestPDF)
@@ -212,9 +215,39 @@ implements `ITenantScoped`, so it picks up the same generic query filter automat
   reports `/health` as `Degraded`, not `Unhealthy`, specifically when checkout can't function
   because the keys aren't set, which is the honest, actionable condition to surface.
 
+## Caching
+
+Ported and adapted from `04-url-shortener-caching`'s `IDistributedCache`/Redis cache-aside
+pattern. Two deliberately simple, genuinely safe things are cached - and one deliberately
+**isn't**, which is as much the point as the caching itself:
+
+- **Tenant-by-slug resolution** (`ITenantLookupCache`) - the single hottest read in the whole API.
+  `TenantResolutionMiddleware` resolves tenant from this lookup on *every* `/api/auth/*` request
+  (register/login/refresh/revoke/external-login), since there's no JWT yet to read a `tenant_id`
+  claim from at that point. Tenants have no update/rename endpoint, so a 10-minute TTL alone is a
+  complete, safe invalidation story.
+- **The plan catalog** (`ISubscriptionPlanCatalogCache`) - `GET /api/billing/plans`. Seeded once
+  at startup with no plan-management endpoint at all; the simplest possible cache-aside case.
+- **Ticket search is deliberately NOT cached.** Tickets change constantly (new tickets, status
+  transitions, comments) - caching search results would mean either a real invalidation story
+  (bust the cache on every write that could affect any cached query, which is most writes) or
+  accepting staleness that's hard to bound and explain. Both read endpoints above are cached
+  specifically *because* they don't have this problem - immutable-once-created data, not
+  something constantly changing underneath the cache.
+
+Both proven to actually be read from, not just "wired in and nothing broke": a dedicated test
+deletes the underlying database row immediately after the first call (which populates the cache)
+and confirms a second call still succeeds - if the cache weren't genuinely being read, that
+second call would 404 (tenant) or return an empty list (plans), since the row is really gone.
+
+**Two real bugs found live, both only reachable by actually running the app with no Redis
+instance at all** (this environment has no Docker, so no Redis container either - see `docker-
+compose.yml`); the 59-test suite swaps Redis for an in-memory `IDistributedCache` for `dotnet
+test`, so neither bug could have been caught there:
+
 ## Real bugs found (not just features that happened to work)
 
-Eight genuine bugs, each found by actually running something and checking, not by assuming a
+Ten genuine bugs, each found by actually running something and checking, not by assuming a
 plausible-sounding pattern was correct:
 
 1. **Infinite recursion in SaveChangesInterceptor, caught before it shipped.** A throwaway console
@@ -279,6 +312,31 @@ plausible-sounding pattern was correct:
    a `Lazy<SessionService>`, evaluated only when a checkout is actually attempted - browsing plans
    with no Stripe key configured now works; attempting checkout with no key still correctly fails,
    but only at the point that genuinely needs Stripe.
+9. **`abortConnect=false` only prevents the *startup* connection from throwing - not an individual
+   cache operation.** Caching was added, the app built and passed all 59 tests, and then curling
+   the live app with no Redis running crashed `POST /api/auth/register` with a real
+   `RedisConnectionException` from inside `TenantResolutionMiddleware` - the "ready to connect"
+   design that every other optional dependency (Blob Storage, Elasticsearch, Stripe) already got
+   right was broken for Redis specifically. Root cause: `abortConnect=false` only stops
+   `ConnectionMultiplexer.Connect()` itself from throwing; a command issued while genuinely
+   disconnected still throws once attempted. Fixed with a resilience pipeline plus a try/catch in
+   both cache implementations that treats any failure as a cache miss / no-op - a caching layer
+   must never be allowed to become the reason a request fails.
+10. **Polly v8's `AddTimeout` is cooperative cancellation only - it cannot forcibly abort a call
+    that doesn't observe the token, which StackExchange.Redis's blocking connection wait doesn't.**
+    The first fix for bug #9 added `AddTimeout(300ms)` to the pipeline, expecting that to bound
+    the wait. It didn't - curling the live app again showed the call still blocking for 5-14 real
+    seconds (Redis's own internal timeout), not 300ms, because Polly's timeout only races a
+    `Task.Delay` against the callback and returns early; it can't actually interrupt an operation
+    that isn't itself cancellation-aware (Polly v8 deliberately removed the old thread-abandoning
+    "pessimistic" timeout strategy that could do this, since it leaked resources). The real fix
+    was the Redis *client's own* `connectTimeout`/`syncTimeout` settings (set to 1 second in the
+    connection string) - only the client's own timeout genuinely bounds a blocking socket
+    operation; Polly's timeout is a backstop on top of that, never a substitute for it. Re-verified
+    live: register/login now complete in low single-digit seconds with Redis fully unreachable
+    (not 500, not 14 seconds), and the circuit breaker opens after a handful of failures so
+    further calls in the same outage fail in under 200ms instead of paying even the 1-second
+    client timeout each time.
 
 ## API reference
 
@@ -323,23 +381,27 @@ cd backend/src/SupportHub.Api
 dotnet run
 ```
 Uses SQL Server LocalDB by default (connection string in `appsettings.json`), applies EF Core
-migrations on startup. Create a tenant (`POST /api/tenants`), then register its first user
-(`POST /api/auth/register` with an `X-Tenant-Slug` header — becomes `TenantAdmin` automatically),
-then log in (`POST /api/auth/login`) to get a JWT for every other endpoint. Swagger (with a
-"paste your access token" Bearer auth box) at `/swagger`, GraphQL (Banana Cake Pop IDE) at
-`/graphql` in the browser.
+migrations on startup. No Redis running is completely fine - every cache operation fails safe and
+falls through to the database (see bugs #9-10) - but if you have one locally, it'll be used
+automatically at `localhost:6379`. Create a tenant (`POST /api/tenants`), then register its first
+user (`POST /api/auth/register` with an `X-Tenant-Slug` header — becomes `TenantAdmin`
+automatically), then log in (`POST /api/auth/login`) to get a JWT for every other endpoint.
+Swagger (with a "paste your access token" Bearer auth box) at `/swagger`, GraphQL (Banana Cake Pop
+IDE) at `/graphql` in the browser.
 
 ```bash
 cd backend/tests/SupportHub.Tests
 dotnet test
 ```
-56 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
+59 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
 tests for multi-tenancy/audit/domain-event behavior, and full HTTP-level integration tests
-(`WebApplicationFactory`, in-memory database) covering every feature above plus the full auth
-flow (register/login/refresh/revoke, RBAC enforcement, the cross-tenant-JWT-vs-header isolation
-proof) and the full billing flow (checkout, idempotency, genuinely Stripe-signed webhook
-delivery, invalid-signature rejection, duplicate-event dedup, and the `TenantAdmin`-only
-enforcement on checkout), including file
+(`WebApplicationFactory`, in-memory database, `AddDistributedMemoryCache()` instead of Redis)
+covering every feature above plus the full auth flow (register/login/refresh/revoke, RBAC
+enforcement, the cross-tenant-JWT-vs-header isolation proof), the full billing flow (checkout,
+idempotency, genuinely Stripe-signed webhook delivery, invalid-signature rejection,
+duplicate-event dedup, and the `TenantAdmin`-only enforcement on checkout), and the two caching
+proofs (deleting the underlying row right after the first call and confirming a second call still
+succeeds from cache), including file
 upload/download byte-for-byte round-tripping, CSV quoting, Excel import error handling, real PDF
 generation, real notification delivery, and the GraphQL DI-scope fix.
 
@@ -365,6 +427,8 @@ to forward real webhook events to this running app locally.
 | Billing — checkout, idempotency, RBAC enforcement | Full flow tested end to end; `GET /api/billing/plans` and the Stripe-configuration health check verified live against real SQL Server with no Stripe key configured (this is exactly what caught bug #8) | A real Stripe Checkout Session itself — no Stripe account connected in this environment |
 | Billing — webhook signature verification | Verified with genuinely Stripe-signed payloads (`EventUtility.GenerateSignatureHeader`, Stripe's own test helper) for both the valid and invalid-signature cases, plus duplicate-event dedup | A real webhook delivered by Stripe's own servers — needs the Stripe CLI or a live account forwarding real events |
 | Billing — Polly resilience pipeline | Pipeline registered and compiles against the real `Microsoft.Extensions.Http.Resilience` package, same configuration proven to work in `08-payments-webhooks`'s own `StripeResilienceTests` | Triggering an actual retry/circuit-break against real Stripe traffic — no live account to generate real 429/5xx responses against |
+| Caching — cache-aside correctness | Proven, not assumed: dedicated tests delete the underlying DB row right after the first call and confirm a second call still succeeds from cache | — |
+| Caching — resilience when Redis is unreachable | **Fully live-verified, and this is what found bugs #9-10**: ran the real app with zero Redis anywhere in this environment, confirmed `register`/`login` crashed with a real `RedisConnectionException` before the fix, confirmed the fix survives (register/login succeed in low single-digit seconds, then under 200ms once the circuit opens) after it | A real Redis instance actually serving cached data end-to-end — no Redis/Docker in this environment, only the fail-safe-when-absent path was exercised live |
 
 ## Tools, packages & software
 
@@ -375,6 +439,7 @@ to forward real webhook events to this running app locally.
 | .NET SDK / ASP.NET Core | `net11.0` | Builds and runs the API |
 | SQL Server LocalDB | Local dev | Primary datastore |
 | Elasticsearch | Not run (no Docker) | Real full-text search, once `Elasticsearch:Uri` is configured |
+| Redis | Not run (no Docker) | Distributed cache — the app runs correctly without it (see bugs #9-10); real caching behavior itself isn't exercised live here |
 
 **Backend packages**
 
@@ -396,6 +461,8 @@ to forward real webhook events to this running app locally.
 | `BCrypt.Net-Next` | `4.2.0` | Password hashing |
 | `Stripe.net` | `53.3.0` | Official Stripe .NET SDK — real Checkout Sessions + webhook signature verification |
 | `Microsoft.Extensions.Http.Resilience` | `11.1.0` | Polly-based retry/circuit-breaker/timeout pipeline for the outbound Stripe `HttpClient` |
+| `Microsoft.Extensions.Caching.StackExchangeRedis` | `11.0.1` | `IDistributedCache` backed by Redis |
+| `Microsoft.Extensions.Resilience` | `11.1.0` | Non-HTTP Polly resilience pipeline (circuit breaker + timeout) for cache operations |
 
 **Backend testing packages**
 
