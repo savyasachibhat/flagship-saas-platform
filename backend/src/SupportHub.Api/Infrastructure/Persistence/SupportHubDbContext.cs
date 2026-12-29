@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Domain.Abstractions;
 using SupportHub.Api.Domain.Entities;
+using SupportHub.Api.Domain.Entities.Billing;
 using SupportHub.Api.Domain.Entities.Identity;
 using SupportHub.Api.Domain.ValueObjects;
 
@@ -24,6 +25,11 @@ public class SupportHubDbContext(DbContextOptions<SupportHubDbContext> options, 
     public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
     public DbSet<ExternalLogin> ExternalLogins => Set<ExternalLogin>();
+
+    public DbSet<SubscriptionPlan> SubscriptionPlans => Set<SubscriptionPlan>();
+    public DbSet<TenantSubscription> TenantSubscriptions => Set<TenantSubscription>();
+    public DbSet<IdempotentRequest> IdempotentRequests => Set<IdempotentRequest>();
+    public DbSet<ProcessedWebhookEvent> ProcessedWebhookEvents => Set<ProcessedWebhookEvent>();
 
     private static readonly MethodInfo SetTenantAndSoftDeleteFilterMethod =
         typeof(SupportHubDbContext).GetMethod(nameof(SetTenantAndSoftDeleteFilter), BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -143,6 +149,27 @@ public class SupportHubDbContext(DbContextOptions<SupportHubDbContext> options, 
             // invited into. See ExternalLogin's own doc comment.
             builder.HasIndex(el => new { el.Provider, el.ProviderKey, el.TenantId }).IsUnique();
             builder.HasOne(el => el.User).WithMany(u => u.ExternalLogins).HasForeignKey(el => el.UserId).IsRequired(false);
+        });
+
+        modelBuilder.Entity<SubscriptionPlan>(builder =>
+        {
+            builder.HasIndex(p => p.Name).IsUnique();
+        });
+
+        modelBuilder.Entity<TenantSubscription>(builder =>
+        {
+            builder.Property(s => s.TenantId).HasConversion(id => id.Value, value => new TenantId(value));
+            builder.HasIndex(s => s.StripeCheckoutSessionId);
+        });
+
+        modelBuilder.Entity<IdempotentRequest>(builder =>
+        {
+            builder.HasIndex(r => r.IdempotencyKey).IsUnique();
+        });
+
+        modelBuilder.Entity<ProcessedWebhookEvent>(builder =>
+        {
+            builder.HasIndex(e => e.StripeEventId).IsUnique();
         });
 
         // Generic, reflection-driven query filters: any entity implementing ITenantScoped (+

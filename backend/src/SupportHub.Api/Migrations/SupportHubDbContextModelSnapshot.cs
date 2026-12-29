@@ -16,7 +16,7 @@ partial class SupportHubDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261229101200_InitialCreate";
+    public override string LastMigrationId => "20261229103106_AddBilling";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -61,6 +61,150 @@ partial class SupportHubDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("Id");
 
                 b.ToTable("AuditLogEntries");
+            });
+
+        modelBuilder.Entity("SupportHub.Api.Domain.Entities.Billing.IdempotentRequest", b =>
+            {
+                var id = b.Property<int>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("int");
+
+                SqlServerPropertyBuilderExtensions.UseIdentityColumn(id);
+
+                b.Property<DateTime>("CreatedAtUtc")
+                    .HasColumnType("datetime2");
+
+                b.Property<string>("Endpoint")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<string>("IdempotencyKey")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(450)");
+
+                b.Property<string>("ResponseBodyJson")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<int>("TenantSubscriptionId")
+                    .HasColumnType("int");
+
+                b.HasKey("Id");
+
+                b.HasIndex("IdempotencyKey")
+                    .IsUnique();
+
+                b.ToTable("IdempotentRequests");
+            });
+
+        modelBuilder.Entity("SupportHub.Api.Domain.Entities.Billing.ProcessedWebhookEvent", b =>
+            {
+                var id = b.Property<int>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("int");
+
+                SqlServerPropertyBuilderExtensions.UseIdentityColumn(id);
+
+                b.Property<string>("EventType")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<DateTime>("ProcessedAtUtc")
+                    .HasColumnType("datetime2");
+
+                b.Property<string>("StripeEventId")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(450)");
+
+                b.HasKey("Id");
+
+                b.HasIndex("StripeEventId")
+                    .IsUnique();
+
+                b.ToTable("ProcessedWebhookEvents");
+            });
+
+        modelBuilder.Entity("SupportHub.Api.Domain.Entities.Billing.SubscriptionPlan", b =>
+            {
+                var id = b.Property<int>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("int");
+
+                SqlServerPropertyBuilderExtensions.UseIdentityColumn(id);
+
+                b.Property<string>("BillingPeriodLabel")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<string>("Currency")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<string>("Description")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<string>("Name")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(450)");
+
+                b.Property<long>("PriceInPaise")
+                    .HasColumnType("bigint");
+
+                b.HasKey("Id");
+
+                b.HasIndex("Name")
+                    .IsUnique();
+
+                b.ToTable("SubscriptionPlans");
+            });
+
+        modelBuilder.Entity("SupportHub.Api.Domain.Entities.Billing.TenantSubscription", b =>
+            {
+                var id = b.Property<int>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("int");
+
+                SqlServerPropertyBuilderExtensions.UseIdentityColumn(id);
+
+                b.Property<DateTime?>("ActivatedAtUtc")
+                    .HasColumnType("datetime2");
+
+                b.Property<long>("AmountInPaise")
+                    .HasColumnType("bigint");
+
+                b.Property<string>("BillingEmail")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<DateTime>("CreatedAtUtc")
+                    .HasColumnType("datetime2");
+
+                b.Property<string>("Currency")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<int>("PlanId")
+                    .HasColumnType("int");
+
+                b.Property<string>("PlanName")
+                    .IsRequired()
+                    .HasColumnType("nvarchar(max)");
+
+                b.Property<int>("Status")
+                    .HasColumnType("int");
+
+                b.Property<string>("StripeCheckoutSessionId")
+                    .HasColumnType("nvarchar(450)");
+
+                b.Property<Guid>("TenantId")
+                    .HasColumnType("uniqueidentifier");
+
+                b.HasKey("Id");
+
+                b.HasIndex("StripeCheckoutSessionId");
+
+                b.ToTable("TenantSubscriptions");
             });
 
         modelBuilder.Entity("SupportHub.Api.Domain.Entities.Customer", b =>

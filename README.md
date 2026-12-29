@@ -19,7 +19,8 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 - **Search**: a real, tested SQL-based default plus an Elasticsearch implementation (written, not live-verified — no Docker here)
 - **GraphQL** (HotChocolate) alongside the REST API, as a complementary query style, not a replacement
 - **Authentication, RBAC, and SSO**: JWT access + refresh tokens, a tenant-scoped `User`/`Role`/`Permission` model, and Google/GitHub/OIDC (Keycloak or Entra ID) external login — every business endpoint derives its tenant exclusively from the signed JWT, never a client-suppliable header (see "Authentication, RBAC, and SSO" below)
-- **Seven genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
+- **Billing**: real Stripe Checkout + webhook signature verification + a retry/circuit-breaker/timeout resilience pipeline, ported from `08-payments-webhooks` and adapted to a per-tenant plan-upgrade flow — see "Billing" below
+- **Eight genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
 
 ## Architecture
 
@@ -32,18 +33,23 @@ saas-platform/
         Entities/          Tenant, Customer, Ticket (aggregate root), TicketComment, TicketAttachment,
                             AuditLogEntry, NotificationRecord
         Entities/Identity/ User, Role, Permission, UserRole, RolePermission, RefreshToken, ExternalLogin
+        Entities/Billing/  SubscriptionPlan, TenantSubscription, IdempotentRequest, ProcessedWebhookEvent
         ValueObjects/      TenantId, TicketId, CustomerId, UserId, EmailAddress, TicketStatus, TicketPriority
         Events/            TicketCreated/Resolved/Closed/Reopened/CommentAdded/EscalatedDomainEvent
       Application/
         Abstractions/      ICurrentTenantService, ICurrentUserService, IDomainEventHandler<T>,
                             IDomainEventDispatcher, INotificationSender, ITicketSearchIndex,
-                            IPasswordHasher, ITokenService, IExternalLoginService
+                            IPasswordHasher, ITokenService, IExternalLoginService,
+                            IStripeCheckoutClient, IStripeWebhookVerifier
         Notifications/     TicketClosedNotificationHandler, TicketEscalatedNotificationHandler
+        Billing/           BillingCheckoutService, BillingWebhookService
       Authorization/       Permissions, Policies, PermissionRequirement/Handler, AuthSchemes
       Infrastructure/
         Persistence/       SupportHubDbContext, Audit/SoftDelete/DomainEventDispatch interceptors
         Tenancy/           CurrentTenantService, CurrentUserService
         Identity/          PasswordHasher (BCrypt), TokenService (JWT), ExternalLoginService, IdentitySeeder
+        Payments/          StripeCheckoutClient (lazy, see bug #8) / FakeStripeCheckoutClient,
+                            StripeWebhookVerifier, StripeResiliencePipeline, BillingSeeder
         Storage/           IAttachmentStorage - local disk (default) / Azure Blob
         ImportExport/      CustomerExcelImporter (ClosedXML), TicketCsvExporter (hand-written)
         Pdf/               TicketReportPdfGenerator (QuestPDF)
@@ -51,13 +57,14 @@ saas-platform/
         Search/            SqlLikeTicketSearchIndex (default) / ElasticsearchTicketSearchIndex
         BackgroundJobs/     TicketEscalationSweepService
       GraphQL/             Query, Types/ - read-only, alongside the REST API, RequireAuthorization()
-      Controllers/         Tenants, Auth, Customers, Tickets, Notifications
+      Controllers/         Tenants, Auth, Customers, Tickets, Notifications, Billing, Webhooks
       Middleware/          TenantResolutionMiddleware - header pre-auth, JWT claim once authenticated
-      Migrations/          EF Core migrations (InitialCreate) - not EnsureCreated(), see bug #6 below
+      Migrations/          EF Core migrations (InitialCreate, AddBilling) - not EnsureCreated(), see bug #6 below
     tests/SupportHub.Tests/
       Domain/              TicketTests - pure unit tests, no database
       Infrastructure/      MultiTenancyIsolationTests, AuditAndDomainEventTests (Sqlite)
-      Integration/         Full HTTP-level tests via WebApplicationFactory, incl. AuthTests, TestAuthHelper
+      Integration/         Full HTTP-level tests via WebApplicationFactory, incl. AuthTests, BillingTests,
+                            TestAuthHelper, StripeTestEvents (genuine Stripe-signed test payloads)
   docker-compose.yml       Elasticsearch, for the search feature specifically (not run - no Docker)
 ```
 
@@ -171,9 +178,43 @@ exchanges for the same JWT/refresh pair `/api/auth/login` issues. The same exter
 one Google user) can be linked to a *different* `User` in each tenant it's invited into — the
 unique index is `(Provider, ProviderKey, TenantId)`, not just `(Provider, ProviderKey)`.
 
+## Billing
+
+Ported and adapted from `08-payments-webhooks`'s real Stripe integration (not a mock-only
+payments demo). `Order` → `TenantSubscription`, tenant-scoped like every other tenant entity (it
+implements `ITenantScoped`, so it picks up the same generic query filter automatically); `Product`
+→ `SubscriptionPlan`, a small seeded catalog (`Pro`, `Enterprise`) shared across all tenants.
+
+- **Real Stripe Checkout**, not a stub: `POST /api/billing/checkout` creates a pending
+  `TenantSubscription` and a real Stripe Checkout Session via the official `Stripe.net` SDK, mode
+  `"payment"` (a one-time charge — real recurring subscription billing via Stripe's
+  subscription-mode Checkout and the `invoice.paid`/`customer.subscription.updated` webhook
+  family is a deliberate scope cut, not attempted here).
+- **Idempotency**: a client-supplied `Idempotency-Key` header is required and honored end to end
+  — both at this API's own level (an `IdempotentRequest` row replays the first response on a
+  retry) and passed through to Stripe's own idempotency key, so a crash between "order saved" and
+  "Stripe session created" can't silently create two sessions for one attempt.
+- **Real webhook signature verification**: `POST /api/webhooks/stripe` uses Stripe's own
+  `EventUtility.ConstructEvent`, verified in tests with genuinely Stripe-signed payloads (built
+  and signed with Stripe.net's own test helper, not hand-rolled), not an unsigned fake. An invalid
+  signature is rejected with a 400 and never touches the subscription. The same event id
+  delivered twice (Stripe's own retry behavior) is recognized and only processed once.
+- **A retry + circuit breaker + timeout resilience pipeline** (Polly, via
+  `Microsoft.Extensions.Http.Resilience`) wraps the outbound "Stripe" `HttpClient` — only retries
+  genuinely transient failures (429, 5xx, network errors), never a permanent 4xx. Stripe.net's own
+  built-in retries are explicitly disabled (`maxNetworkRetries: 0`) so this pipeline is the one
+  and only retry authority, not two retry layers multiplying real API traffic.
+- **RBAC applied to billing itself**: only `TenantAdmin` (via the `tenant.manage` permission) can
+  start a checkout — proven by a dedicated test that registers a second, `Agent`-role user in the
+  same tenant and confirms a 403.
+- **No live Stripe account connected** (`Stripe:SecretKey`/`WebhookSecret` deliberately blank, same
+  "ready to connect" pattern as Blob Storage/Elasticsearch/SSO) — `StripeConfigurationHealthCheck`
+  reports `/health` as `Degraded`, not `Unhealthy`, specifically when checkout can't function
+  because the keys aren't set, which is the honest, actionable condition to surface.
+
 ## Real bugs found (not just features that happened to work)
 
-Seven genuine bugs, each found by actually running something and checking, not by assuming a
+Eight genuine bugs, each found by actually running something and checking, not by assuming a
 plausible-sounding pattern was correct:
 
 1. **Infinite recursion in SaveChangesInterceptor, caught before it shipped.** A throwaway console
@@ -225,6 +266,19 @@ plausible-sounding pattern was correct:
    and `/api/auth/login` against the live app. Fixed by comparing the whole converted value
    (`u.Email == new EmailAddress(request.Email)`) instead — EF's registered `HasConversion` already
    knows how to translate that; reaching into `.Value` first does not.
+8. **An eagerly-constructed Stripe client crashed an endpoint that never touches Stripe at all.**
+   `StripeCheckoutClient`'s constructor built a real `StripeClient` immediately, which throws
+   ("API key cannot be the empty string") the moment `Stripe:SecretKey` is blank - the correct,
+   documented default for this "ready to connect" project. The bug: `BillingController`
+   constructor-injects `BillingCheckoutService` (which depends on `IStripeCheckoutClient`) for
+   *every* action on that controller, so DI had to build the whole dependency graph just to
+   instantiate the controller at all - a plain `GET /api/billing/plans`, which never calls Stripe,
+   500'd with a Stripe-client stack trace. Found by actually curling the live, running app (the
+   test suite never could have caught this - it swaps in `FakeStripeCheckoutClient`, which has no
+   eager Stripe client to construct). Fixed by deferring the real `StripeClient` construction into
+   a `Lazy<SessionService>`, evaluated only when a checkout is actually attempted - browsing plans
+   with no Stripe key configured now works; attempting checkout with no key still correctly fails,
+   but only at the point that genuinely needs Stripe.
 
 ## API reference
 
@@ -250,11 +304,17 @@ plausible-sounding pattern was correct:
 | GET | `/api/tickets/search?q=` | Full-text search (SQL-LIKE default, or Elasticsearch if configured) |
 | GET | `/api/notifications` | Read-only — see what notifications were actually sent |
 | POST | `/graphql` | GraphQL query surface — `tickets`, `ticket(id)`, `customers` — `RequireAuthorization()` |
+| GET | `/api/billing/plans` | List the seeded plan catalog (`Pro`, `Enterprise`) — `[Authorize]` |
+| GET | `/api/billing/subscription` | This tenant's latest subscription attempt — 404 if still on the free Starter plan |
+| POST | `/api/billing/checkout` | Creates a pending subscription + real Stripe Checkout Session — requires `tenant.manage` (`TenantAdmin` only) and an `Idempotency-Key` header |
+| POST | `/api/webhooks/stripe` | Stripe's own server-to-server callback — not `[Authorize]`, not tenant-scoped; verified by Stripe signature instead (see "Billing" above) |
 
 `POST /api/tenants` and every `/api/auth/*` endpoint resolve tenant from an `X-Tenant-Slug`
 header (there's no JWT yet). Every other endpoint is `[Authorize]`-protected and derives tenant
 **exclusively** from the authenticated JWT's `tenant_id` claim — a header is never trusted for
 tenant identity once a JWT exists, see "Authentication, RBAC, and SSO" above for why.
+`/api/webhooks/*` is the one deliberate exception to both rules, since it's Stripe calling back,
+not a tenant's own user — see "Billing" above.
 
 ## Running it locally
 
@@ -273,13 +333,20 @@ then log in (`POST /api/auth/login`) to get a JWT for every other endpoint. Swag
 cd backend/tests/SupportHub.Tests
 dotnet test
 ```
-47 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
+56 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
 tests for multi-tenancy/audit/domain-event behavior, and full HTTP-level integration tests
 (`WebApplicationFactory`, in-memory database) covering every feature above plus the full auth
 flow (register/login/refresh/revoke, RBAC enforcement, the cross-tenant-JWT-vs-header isolation
-proof), including file
+proof) and the full billing flow (checkout, idempotency, genuinely Stripe-signed webhook
+delivery, invalid-signature rejection, duplicate-event dedup, and the `TenantAdmin`-only
+enforcement on checkout), including file
 upload/download byte-for-byte round-tripping, CSV quoting, Excel import error handling, real PDF
 generation, real notification delivery, and the GraphQL DI-scope fix.
+
+To exercise checkout against a *real* Stripe account: create a free test-mode account, set
+`Stripe:SecretKey`/`Stripe:WebhookSecret` (via user secrets, not `appsettings.json`), and use the
+[Stripe CLI](https://docs.stripe.com/stripe-cli) (`stripe listen --forward-to localhost:5280/api/webhooks/stripe`)
+to forward real webhook events to this running app locally.
 
 ## What's verified live vs. not
 
@@ -295,6 +362,9 @@ generation, real notification delivery, and the GraphQL DI-scope fix.
 | GraphQL | Real query execution verified live against real SQL Server, after fixing the DI-scope bug | Mutations (deliberately REST-only, not attempted) |
 | JWT auth + RBAC | Full register → login → protected-endpoint → refresh → revoke flow, verified live against real SQL Server (not just the in-memory test host) — includes the cross-tenant JWT-vs-header isolation proof and role-based 403 on delete | — |
 | SSO (Google/GitHub/OIDC) | The unregistered-provider failure mode verified live (500 with an explicit, actionable error — confirmed exactly matches `01-auth-rbac`'s own documented behavior); the account-linking logic (`ExternalLoginService`) is unit-tested directly with simulated claims | A full real OAuth consent-screen round trip — needs a real registered Google/GitHub/Keycloak app, not available in this environment |
+| Billing — checkout, idempotency, RBAC enforcement | Full flow tested end to end; `GET /api/billing/plans` and the Stripe-configuration health check verified live against real SQL Server with no Stripe key configured (this is exactly what caught bug #8) | A real Stripe Checkout Session itself — no Stripe account connected in this environment |
+| Billing — webhook signature verification | Verified with genuinely Stripe-signed payloads (`EventUtility.GenerateSignatureHeader`, Stripe's own test helper) for both the valid and invalid-signature cases, plus duplicate-event dedup | A real webhook delivered by Stripe's own servers — needs the Stripe CLI or a live account forwarding real events |
+| Billing — Polly resilience pipeline | Pipeline registered and compiles against the real `Microsoft.Extensions.Http.Resilience` package, same configuration proven to work in `08-payments-webhooks`'s own `StripeResilienceTests` | Triggering an actual retry/circuit-break against real Stripe traffic — no live account to generate real 429/5xx responses against |
 
 ## Tools, packages & software
 
@@ -324,6 +394,8 @@ generation, real notification delivery, and the GraphQL DI-scope fix.
 | `Microsoft.AspNetCore.Authentication.JwtBearer` | `11.0.1` | JWT bearer authentication |
 | `Microsoft.AspNetCore.Authentication.Google` / `AspNet.Security.OAuth.GitHub` / `Microsoft.AspNetCore.Authentication.OpenIdConnect` | `11.0.1` each | SSO — Google, GitHub, and the generic OIDC handler shared by Keycloak/Entra ID |
 | `BCrypt.Net-Next` | `4.2.0` | Password hashing |
+| `Stripe.net` | `53.3.0` | Official Stripe .NET SDK — real Checkout Sessions + webhook signature verification |
+| `Microsoft.Extensions.Http.Resilience` | `11.1.0` | Polly-based retry/circuit-breaker/timeout pipeline for the outbound Stripe `HttpClient` |
 
 **Backend testing packages**
 

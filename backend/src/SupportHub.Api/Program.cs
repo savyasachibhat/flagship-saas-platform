@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using SupportHub.Api.Application.Abstractions;
+using SupportHub.Api.Application.Billing;
 using SupportHub.Api.Application.Notifications;
 using SupportHub.Api.Authorization;
 using SupportHub.Api.Domain.Events;
@@ -12,6 +13,8 @@ using SupportHub.Api.Infrastructure.DomainEvents;
 using SupportHub.Api.Infrastructure.Identity;
 using SupportHub.Api.Infrastructure.Identity.Options;
 using SupportHub.Api.Infrastructure.Notifications;
+using SupportHub.Api.Infrastructure.Payments;
+using SupportHub.Api.Infrastructure.Payments.Options;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Infrastructure.Storage;
 using SupportHub.Api.Infrastructure.Tenancy;
@@ -208,7 +211,39 @@ builder.Services.AddDbContext<SupportHubDbContext>((sp, options) =>
         sp.GetRequiredService<DomainEventDispatchInterceptor>());
 });
 
-builder.Services.AddHealthChecks().AddDbContextCheck<SupportHubDbContext>("database");
+builder.Services.Configure<StripeOptions>(builder.Configuration.GetSection(StripeOptions.SectionName));
+
+builder.Services.AddHealthChecks()
+    .AddDbContextCheck<SupportHubDbContext>("database")
+    .AddCheck<StripeConfigurationHealthCheck>("stripe-configuration");
+
+builder.Services.AddScoped<BillingCheckoutService>();
+builder.Services.AddScoped<BillingWebhookService>();
+
+// The webhook signature check is always real - that's the whole point of this feature. Only the
+// outbound "create a Checkout Session" call (which needs a live Stripe key and a real network
+// call) gets swapped out for a fake one in tests.
+builder.Services.AddScoped<IStripeWebhookVerifier, StripeWebhookVerifier>();
+
+if (isTesting)
+{
+    builder.Services.AddScoped<IStripeCheckoutClient, FakeStripeCheckoutClient>();
+}
+else
+{
+    // Resilience (Polly, via Microsoft.Extensions.Http.Resilience): without this, a single
+    // dropped connection or a transient Stripe 5xx/429 fails the whole checkout request
+    // immediately. Retry only covers genuinely transient conditions; a permanent 4xx (bad
+    // request, invalid API key) is correctly left alone.
+    builder.Services.AddHttpClient("Stripe", client =>
+    {
+        client.BaseAddress = new Uri("https://api.stripe.com/");
+        client.Timeout = TimeSpan.FromSeconds(20);
+    })
+    .AddResilienceHandler("stripe-pipeline", StripeResiliencePipeline.Configure);
+
+    builder.Services.AddScoped<IStripeCheckoutClient, StripeCheckoutClient>();
+}
 
 // Ready-to-connect, not pre-connected (same pattern as 08-payments-webhooks' Stripe keys and
 // the cloud portfolio's own Blob Storage config) - local disk needs zero setup and is what
@@ -268,6 +303,7 @@ using (var seedScope = app.Services.CreateScope())
 {
     var seedDb = seedScope.ServiceProvider.GetRequiredService<SupportHubDbContext>();
     await IdentitySeeder.SeedAsync(seedDb);
+    await BillingSeeder.SeedAsync(seedDb);
 }
 
 if (app.Environment.IsDevelopment())
