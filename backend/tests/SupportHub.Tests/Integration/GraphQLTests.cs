@@ -1,7 +1,6 @@
 using System.Net.Http.Json;
 using FluentAssertions;
 using SupportHub.Api.Domain.ValueObjects;
-using SupportHub.Api.Middleware;
 using SupportHub.Api.Models.Dtos;
 
 namespace SupportHub.Tests.Integration;
@@ -15,13 +14,6 @@ public class GraphQLTests : IClassFixture<CustomWebApplicationFactory>
         _client = factory.CreateClient();
     }
 
-    private HttpClient ClientFor(string tenantSlug)
-    {
-        _client.DefaultRequestHeaders.Remove(TenantResolutionMiddleware.TenantSlugHeaderName);
-        _client.DefaultRequestHeaders.Add(TenantResolutionMiddleware.TenantSlugHeaderName, tenantSlug);
-        return _client;
-    }
-
     private static async Task<HttpResponseMessage> PostGraphQLAsync(HttpClient client, string query) =>
         await client.PostAsJsonAsync("/graphql", new { query });
 
@@ -29,8 +21,7 @@ public class GraphQLTests : IClassFixture<CustomWebApplicationFactory>
     public async Task QueryingTickets_ReturnsExactlyTheFieldsRequested()
     {
         var slug = $"acme-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slug));
-        var client = ClientFor(slug);
+        var client = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slug);
 
         var customer = (await (await client.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
@@ -53,15 +44,13 @@ public class GraphQLTests : IClassFixture<CustomWebApplicationFactory>
     {
         var slugA = $"acme-{Guid.NewGuid():N}";
         var slugB = $"globex-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slugA));
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Globex Corp", slugB));
 
-        var clientA = ClientFor(slugA);
+        var clientA = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slugA);
         var customerA = (await (await clientA.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
         await clientA.PostAsJsonAsync("/api/tickets", new CreateTicketRequest(customerA.Id, "Acme-only ticket", "desc", TicketPriority.Low));
 
-        var clientB = ClientFor(slugB);
+        var clientB = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Globex Corp", slugB);
         var response = await PostGraphQLAsync(clientB, "{ tickets { subject } }");
         var body = await response.Content.ReadAsStringAsync();
 
@@ -69,21 +58,16 @@ public class GraphQLTests : IClassFixture<CustomWebApplicationFactory>
     }
 
     [Fact]
-    public async Task QueryingWithNoTenantHeader_IsBlockedBeforeGraphQLEvenRuns()
+    public async Task QueryingWithNoAuthentication_IsBlockedBeforeGraphQLEvenRuns()
     {
-        var client = _client;
-        client.DefaultRequestHeaders.Remove(TenantResolutionMiddleware.TenantSlugHeaderName);
+        // GraphQL is mapped with .RequireAuthorization() (see Program.cs) - an unauthenticated
+        // caller is rejected by ASP.NET Core's own authorization middleware before the request
+        // ever reaches HotChocolate's execution pipeline, same as any other [Authorize]-protected
+        // endpoint. There is no tenant header fallback for this endpoint at all anymore - see
+        // TenantResolutionMiddleware's own doc comment for why a client-suppliable header is
+        // never trusted for a protected endpoint's tenant identity.
+        var response = await PostGraphQLAsync(_client, "{ tickets { subject } }");
 
-        // Not a GraphQL-shaped error - TenantResolutionMiddleware runs before the GraphQL
-        // endpoint at all (it has no exemption for /graphql), so this is the same plain 400 JSON
-        // body every other non-exempt endpoint gets. Query.ResolveRequestScopedServices' own
-        // "no tenant resolved" check is defense in depth for that middleware behavior changing
-        // later, not something reachable through the current pipeline - this test documents
-        // that reality instead of asserting a GraphQL-error shape that doesn't actually happen.
-        var response = await PostGraphQLAsync(client, "{ tickets { subject } }");
-        var body = await response.Content.ReadAsStringAsync();
-
-        response.StatusCode.Should().Be(System.Net.HttpStatusCode.BadRequest);
-        body.Should().Contain("Missing required").And.NotContain("\"errors\"");
+        response.StatusCode.Should().Be(System.Net.HttpStatusCode.Unauthorized);
     }
 }

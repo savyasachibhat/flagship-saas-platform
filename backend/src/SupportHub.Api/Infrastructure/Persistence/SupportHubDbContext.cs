@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Domain.Abstractions;
 using SupportHub.Api.Domain.Entities;
+using SupportHub.Api.Domain.Entities.Identity;
 using SupportHub.Api.Domain.ValueObjects;
 
 namespace SupportHub.Api.Infrastructure.Persistence;
@@ -15,6 +16,14 @@ public class SupportHubDbContext(DbContextOptions<SupportHubDbContext> options, 
     public DbSet<Ticket> Tickets => Set<Ticket>();
     public DbSet<AuditLogEntry> AuditLogEntries => Set<AuditLogEntry>();
     public DbSet<NotificationRecord> Notifications => Set<NotificationRecord>();
+
+    public DbSet<User> Users => Set<User>();
+    public DbSet<Role> Roles => Set<Role>();
+    public DbSet<Permission> Permissions => Set<Permission>();
+    public DbSet<UserRole> UserRoles => Set<UserRole>();
+    public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
+    public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
+    public DbSet<ExternalLogin> ExternalLogins => Set<ExternalLogin>();
 
     private static readonly MethodInfo SetTenantAndSoftDeleteFilterMethod =
         typeof(SupportHubDbContext).GetMethod(nameof(SetTenantAndSoftDeleteFilter), BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -71,6 +80,69 @@ public class SupportHubDbContext(DbContextOptions<SupportHubDbContext> options, 
         modelBuilder.Entity<NotificationRecord>(builder =>
         {
             builder.Property(n => n.TenantId).HasConversion(id => id.Value, value => new TenantId(value));
+        });
+
+        modelBuilder.Entity<User>(builder =>
+        {
+            builder.Property(u => u.Id).HasConversion(id => id.Value, value => new UserId(value)).ValueGeneratedNever();
+            builder.Property(u => u.TenantId).HasConversion(id => id.Value, value => new TenantId(value));
+            builder.Property(u => u.Email).HasConversion(e => e.Value, v => new Domain.ValueObjects.EmailAddress(v));
+
+            // Unique per tenant, not globally - two different tenants are allowed to each have
+            // their own "priya@acme.test" user; this is a different uniqueness shape than
+            // 01-auth-rbac's single-tenant version, which had a plain global unique index.
+            builder.HasIndex(u => new { u.TenantId, u.Email }).IsUnique();
+        });
+
+        modelBuilder.Entity<Role>(builder =>
+        {
+            builder.HasIndex(r => r.Name).IsUnique();
+        });
+
+        modelBuilder.Entity<Permission>(builder =>
+        {
+            builder.HasIndex(p => p.Name).IsUnique();
+        });
+
+        modelBuilder.Entity<UserRole>(builder =>
+        {
+            builder.Property(ur => ur.UserId).HasConversion(id => id.Value, value => new UserId(value));
+            builder.HasKey(ur => new { ur.UserId, ur.RoleId });
+            // IsRequired(false): User carries a tenant+soft-delete query filter but UserRole does
+            // not - EF Core warns at startup that a "required" dependent-to-principal navigation
+            // combined with a filtered principal can silently inner-join away rows. Marking the
+            // relationship optional (independent of the C# non-nullable `User` property, which
+            // stays accurate - a UserRole conceptually always has a User) tells EF not to assume
+            // that join is always safe, which is the officially documented fix; every actual
+            // query here goes through db.Users directly; nothing queries UserRole.Include(User).
+            builder.HasOne(ur => ur.User).WithMany(u => u.UserRoles).HasForeignKey(ur => ur.UserId).IsRequired(false);
+            builder.HasOne(ur => ur.Role).WithMany(r => r.UserRoles).HasForeignKey(ur => ur.RoleId);
+        });
+
+        modelBuilder.Entity<RolePermission>(builder =>
+        {
+            builder.HasKey(rp => new { rp.RoleId, rp.PermissionId });
+            builder.HasOne(rp => rp.Role).WithMany(r => r.RolePermissions).HasForeignKey(rp => rp.RoleId);
+            builder.HasOne(rp => rp.Permission).WithMany(p => p.RolePermissions).HasForeignKey(rp => rp.PermissionId);
+        });
+
+        modelBuilder.Entity<RefreshToken>(builder =>
+        {
+            builder.Property(rt => rt.UserId).HasConversion(id => id.Value, value => new UserId(value));
+            builder.HasIndex(rt => rt.TokenHash).IsUnique();
+            builder.HasOne(rt => rt.User).WithMany(u => u.RefreshTokens).HasForeignKey(rt => rt.UserId).IsRequired(false);
+        });
+
+        modelBuilder.Entity<ExternalLogin>(builder =>
+        {
+            builder.Property(el => el.UserId).HasConversion(id => id.Value, value => new UserId(value));
+            builder.Property(el => el.TenantId).HasConversion(id => id.Value, value => new TenantId(value));
+
+            // The same external account can only be linked once per tenant - not globally, so
+            // the same Google account can have a separate User (and link) in each tenant it's
+            // invited into. See ExternalLogin's own doc comment.
+            builder.HasIndex(el => new { el.Provider, el.ProviderKey, el.TenantId }).IsUnique();
+            builder.HasOne(el => el.User).WithMany(u => u.ExternalLogins).HasForeignKey(el => el.UserId).IsRequired(false);
         });
 
         // Generic, reflection-driven query filters: any entity implementing ITenantScoped (+

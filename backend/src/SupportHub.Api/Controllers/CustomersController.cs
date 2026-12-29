@@ -1,6 +1,8 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Application.Abstractions;
+using SupportHub.Api.Authorization;
 using SupportHub.Api.Domain.Entities;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Models.Dtos;
@@ -9,6 +11,7 @@ namespace SupportHub.Api.Controllers;
 
 [ApiController]
 [Route("api/customers")]
+[Authorize]
 public class CustomersController(SupportHubDbContext db, ICurrentTenantService currentTenant) : ControllerBase
 {
     [HttpGet]
@@ -58,6 +61,7 @@ public class CustomersController(SupportHubDbContext db, ICurrentTenantService c
     }
 
     [HttpDelete("{id:guid}")]
+    [Authorize(Policy = Policies.CanDeleteCustomers)]
     public async Task<IActionResult> Delete(Guid id, CancellationToken cancellationToken)
     {
         var customer = await db.Customers.FirstOrDefaultAsync(c => c.Id == new Domain.ValueObjects.CustomerId(id), cancellationToken);

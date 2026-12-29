@@ -3,7 +3,6 @@ using System.Net.Http.Json;
 using ClosedXML.Excel;
 using FluentAssertions;
 using SupportHub.Api.Domain.ValueObjects;
-using SupportHub.Api.Middleware;
 using SupportHub.Api.Models.Dtos;
 
 namespace SupportHub.Tests.Integration;
@@ -15,13 +14,6 @@ public class ImportExportTests : IClassFixture<CustomWebApplicationFactory>
     public ImportExportTests(CustomWebApplicationFactory factory)
     {
         _client = factory.CreateClient();
-    }
-
-    private HttpClient ClientFor(string tenantSlug)
-    {
-        _client.DefaultRequestHeaders.Remove(TenantResolutionMiddleware.TenantSlugHeaderName);
-        _client.DefaultRequestHeaders.Add(TenantResolutionMiddleware.TenantSlugHeaderName, tenantSlug);
-        return _client;
     }
 
     private static byte[] BuildWorkbook(params (string Name, string Email)[] rows)
@@ -48,8 +40,7 @@ public class ImportExportTests : IClassFixture<CustomWebApplicationFactory>
     public async Task ImportingAValidExcelFile_CreatesAllCustomers()
     {
         var slug = $"acme-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slug));
-        var client = ClientFor(slug);
+        var client = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slug);
 
         var workbookBytes = BuildWorkbook(("Priya Sharma", "priya@acme.test"), ("Rohan Verma", "rohan@acme.test"));
         using var content = new MultipartFormDataContent();
@@ -70,8 +61,7 @@ public class ImportExportTests : IClassFixture<CustomWebApplicationFactory>
     public async Task ImportingAFileWithOneBadRow_ImportsTheGoodRowsAndReportsTheBadOne()
     {
         var slug = $"acme-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slug));
-        var client = ClientFor(slug);
+        var client = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slug);
 
         // Row 2 is valid, row 3 has an invalid email - this is the actual behavior worth
         // proving: one bad row doesn't sink the whole import, and the caller finds out exactly
@@ -92,8 +82,7 @@ public class ImportExportTests : IClassFixture<CustomWebApplicationFactory>
     public async Task ExportingTickets_ReturnsRealCsvWithTheTicketsSubjectInIt()
     {
         var slug = $"acme-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slug));
-        var client = ClientFor(slug);
+        var client = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slug);
 
         var customer = (await (await client.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;

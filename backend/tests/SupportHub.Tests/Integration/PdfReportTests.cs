@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
 using SupportHub.Api.Domain.ValueObjects;
-using SupportHub.Api.Middleware;
 using SupportHub.Api.Models.Dtos;
 
 namespace SupportHub.Tests.Integration;
@@ -16,19 +15,11 @@ public class PdfReportTests : IClassFixture<CustomWebApplicationFactory>
         _client = factory.CreateClient();
     }
 
-    private HttpClient ClientFor(string tenantSlug)
-    {
-        _client.DefaultRequestHeaders.Remove(TenantResolutionMiddleware.TenantSlugHeaderName);
-        _client.DefaultRequestHeaders.Add(TenantResolutionMiddleware.TenantSlugHeaderName, tenantSlug);
-        return _client;
-    }
-
     [Fact]
     public async Task DownloadingATicketReport_ReturnsARealPdf()
     {
         var slug = $"acme-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slug));
-        var client = ClientFor(slug);
+        var client = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slug);
 
         var customer = (await (await client.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
@@ -58,17 +49,15 @@ public class PdfReportTests : IClassFixture<CustomWebApplicationFactory>
     {
         var slugA = $"acme-{Guid.NewGuid():N}";
         var slugB = $"globex-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slugA));
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Globex Corp", slugB));
 
-        var clientA = ClientFor(slugA);
+        var clientA = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slugA);
         var customerA = (await (await clientA.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
         var ticketA = (await (await clientA.PostAsJsonAsync("/api/tickets",
                 new CreateTicketRequest(customerA.Id, "Subject", "desc", TicketPriority.Low)))
             .Content.ReadFromJsonAsync<TicketResponse>())!;
 
-        var clientB = ClientFor(slugB);
+        var clientB = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Globex Corp", slugB);
         var response = await clientB.GetAsync($"/api/tickets/{ticketA.Id}/report.pdf");
 
         response.StatusCode.Should().Be(HttpStatusCode.NotFound);

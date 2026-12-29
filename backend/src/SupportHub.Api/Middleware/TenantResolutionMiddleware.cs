@@ -1,38 +1,81 @@
+using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
+using SupportHub.Api.Authorization;
+using SupportHub.Api.Domain.ValueObjects;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Infrastructure.Tenancy;
 
 namespace SupportHub.Api.Middleware;
 
 /// <summary>
-/// Resolves the tenant for this request from an X-Tenant-Slug header and sets it on
-/// CurrentTenantService before anything downstream touches the database - SupportHubDbContext's
-/// global query filters read that value for every query for the rest of the request. A real
-/// production deployment would more likely resolve this from the request's subdomain
-/// (acme.supporthub.example.com) rather than a header; a header is simpler to demo and test
-/// with curl/Swagger without needing real DNS/subdomain routing set up locally - see this
-/// project's README for the subdomain-based alternative and why a header was chosen for this
-/// implementation instead.
+/// Resolves the tenant for this request and sets it on CurrentTenantService before anything
+/// downstream touches the database - SupportHubDbContext's global query filters read that value
+/// for every query for the rest of the request.
+///
+/// Two different sources, depending on the path, and this split is a real security boundary, not
+/// a convenience:
+///   - /api/auth/* (register/login/refresh/revoke/external-login) still trusts the client-
+///     supplied X-Tenant-Slug header, because there is no JWT yet at this point in the flow -
+///     that's the entire reason those endpoints exist.
+///   - Every other, [Authorize]-protected endpoint derives tenant EXCLUSIVELY from the signed
+///     JWT's tenant_id claim. A client-suppliable header is never trusted for tenant identity
+///     here - otherwise a caller could present a valid JWT for Tenant A alongside an
+///     X-Tenant-Slug header for Tenant B and read/write Tenant B's data. This runs after
+///     UseAuthentication() specifically so context.User is already populated from the bearer
+///     token by the time this middleware inspects it.
 /// </summary>
 public sealed class TenantResolutionMiddleware(RequestDelegate next)
 {
     public const string TenantSlugHeaderName = "X-Tenant-Slug";
     public const string UserNameHeaderName = "X-User-Name";
 
-    // Platform-level endpoints that run before any tenant exists, or that genuinely don't need
-    // one - a brand new tenant has to be created by *something* that isn't itself tenant-scoped.
+    // Platform-level endpoints that run before any tenant exists, or that genuinely don't need one.
     private static readonly string[] TenantExemptPathPrefixes = ["/health", "/swagger", "/api/tenants"];
+
+    // Pre-authentication endpoints - see this class's own doc comment for why these still trust
+    // the header instead of a JWT claim.
+    private static readonly string[] AuthHeaderBasedPathPrefixes = ["/api/auth"];
 
     public async Task InvokeAsync(HttpContext context, SupportHubDbContext db, CurrentTenantService currentTenant, CurrentUserService currentUser)
     {
-        currentUser.Set(context.Request.Headers[UserNameHeaderName].FirstOrDefault() ?? "anonymous");
-
         if (TenantExemptPathPrefixes.Any(prefix => context.Request.Path.StartsWithSegments(prefix)))
         {
             await next(context);
             return;
         }
 
+        if (AuthHeaderBasedPathPrefixes.Any(prefix => context.Request.Path.StartsWithSegments(prefix)))
+        {
+            currentUser.Set(context.Request.Headers[UserNameHeaderName].FirstOrDefault() ?? "anonymous");
+            await ResolveFromHeaderAsync(context, db, currentTenant);
+            return;
+        }
+
+        if (context.User.Identity?.IsAuthenticated == true)
+        {
+            var tenantIdClaim = context.User.FindFirst(ClaimTypesExtensions.TenantId)?.Value;
+            if (Guid.TryParse(tenantIdClaim, out var tenantGuid))
+            {
+                currentTenant.Set(new TenantId(tenantGuid));
+            }
+
+            var email = context.User.FindFirst(ClaimTypes.Email)?.Value;
+            currentUser.Set(email ?? "unknown");
+        }
+        else
+        {
+            currentUser.Set("anonymous");
+            // CurrentTenantService stays unset - every tenant-scoped query filter fails closed
+            // (matches nothing) rather than matching every tenant's rows. [Authorize] on each
+            // controller/action is what actually produces the 401 for an unauthenticated caller;
+            // this just guarantees that even a bug in an [Authorize] attribute can't leak data.
+        }
+
+        await next(context);
+    }
+
+    private async Task ResolveFromHeaderAsync(HttpContext context, SupportHubDbContext db, CurrentTenantService currentTenant)
+    {
         var slug = context.Request.Headers[TenantSlugHeaderName].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(slug))
         {
@@ -41,8 +84,6 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next)
             return;
         }
 
-        // IgnoreQueryFilters() isn't needed here - Tenant doesn't implement ITenantScoped, so no
-        // filter applies to it in the first place (see SupportHubDbContext's OnModelCreating).
         var tenant = await db.Tenants.FirstOrDefaultAsync(t => t.Slug == slug.ToLowerInvariant());
         if (tenant is null)
         {

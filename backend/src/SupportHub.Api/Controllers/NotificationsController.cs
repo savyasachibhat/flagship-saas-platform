@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Infrastructure.Persistence;
@@ -14,6 +15,7 @@ public record NotificationResponse(Guid Id, string Channel, string Recipient, st
 /// </summary>
 [ApiController]
 [Route("api/notifications")]
+[Authorize]
 public class NotificationsController(SupportHubDbContext db) : ControllerBase
 {
     [HttpGet]

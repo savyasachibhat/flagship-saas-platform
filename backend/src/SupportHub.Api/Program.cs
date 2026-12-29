@@ -1,9 +1,16 @@
+using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
 using SupportHub.Api.Application.Abstractions;
 using SupportHub.Api.Application.Notifications;
+using SupportHub.Api.Authorization;
 using SupportHub.Api.Domain.Events;
 using SupportHub.Api.Infrastructure.DomainEvents;
+using SupportHub.Api.Infrastructure.Identity;
+using SupportHub.Api.Infrastructure.Identity.Options;
 using SupportHub.Api.Infrastructure.Notifications;
 using SupportHub.Api.Infrastructure.Persistence;
 using SupportHub.Api.Infrastructure.Storage;
@@ -46,6 +53,92 @@ builder.Services.AddScoped<CurrentTenantService>();
 builder.Services.AddScoped<ICurrentTenantService>(sp => sp.GetRequiredService<CurrentTenantService>());
 builder.Services.AddScoped<CurrentUserService>();
 builder.Services.AddScoped<ICurrentUserService>(sp => sp.GetRequiredService<CurrentUserService>());
+
+builder.Services.Configure<JwtOptions>(builder.Configuration.GetSection(JwtOptions.SectionName));
+var jwtOptions = builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>()
+    ?? throw new InvalidOperationException("Missing 'Jwt' configuration section.");
+
+builder.Services.Configure<ExternalAuthOptions>(builder.Configuration.GetSection(ExternalAuthOptions.SectionName));
+var externalAuthOptions = builder.Configuration.GetSection(ExternalAuthOptions.SectionName).Get<ExternalAuthOptions>()
+    ?? new ExternalAuthOptions();
+
+builder.Services.AddScoped<IPasswordHasher, PasswordHasher>();
+builder.Services.AddSingleton<ITokenService, TokenService>();
+builder.Services.AddScoped<IExternalLoginService, ExternalLoginService>();
+
+builder.Services.AddSingleton<IAuthorizationHandler, PermissionAuthorizationHandler>();
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy(Policies.CanDeleteTickets, p => p.Requirements.Add(new PermissionRequirement(Permissions.TicketsDelete)));
+    options.AddPolicy(Policies.CanDeleteCustomers, p => p.Requirements.Add(new PermissionRequirement(Permissions.CustomersDelete)));
+    options.AddPolicy(Policies.CanManageTenant, p => p.Requirements.Add(new PermissionRequirement(Permissions.TenantManage)));
+});
+
+// JwtBearer stays the one real authentication scheme for protecting normal API endpoints - the
+// external-provider schemes below only ever write to a short-lived ExternalCookie, which never
+// authenticates a protected endpoint on its own. See AuthController.ExternalLoginCallback for
+// how an external sign-in still ends up producing a real JWT.
+var authBuilder = builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            ValidIssuer = jwtOptions.Issuer,
+            ValidAudience = jwtOptions.Audience,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtOptions.SecretKey)),
+            ClockSkew = TimeSpan.FromSeconds(30),
+        };
+    })
+    .AddCookie(AuthSchemes.ExternalCookie, options =>
+    {
+        options.Cookie.Name = "SupportHub.ExternalLogin";
+    });
+
+// Ready to connect, not pre-connected (same pattern as Blob Storage/Elasticsearch config above) -
+// each provider is only registered once its own credentials are actually configured, so a blank
+// appsettings.json doesn't produce a provider that's wired up but guaranteed to fail.
+if (!string.IsNullOrEmpty(externalAuthOptions.Google.ClientId))
+{
+    authBuilder.AddGoogle(AuthSchemes.Google, options =>
+    {
+        options.SignInScheme = AuthSchemes.ExternalCookie;
+        options.ClientId = externalAuthOptions.Google.ClientId;
+        options.ClientSecret = externalAuthOptions.Google.ClientSecret;
+    });
+}
+
+if (!string.IsNullOrEmpty(externalAuthOptions.GitHub.ClientId))
+{
+    authBuilder.AddGitHub(AuthSchemes.GitHub, options =>
+    {
+        options.SignInScheme = AuthSchemes.ExternalCookie;
+        options.ClientId = externalAuthOptions.GitHub.ClientId;
+        options.ClientSecret = externalAuthOptions.GitHub.ClientSecret;
+        // GitHub's /user endpoint only returns a private email if this scope is explicitly
+        // granted - without it ExternalLoginService falls back to a synthetic placeholder email.
+        options.Scope.Add("user:email");
+    });
+}
+
+if (!string.IsNullOrEmpty(externalAuthOptions.Oidc.Authority))
+{
+    authBuilder.AddOpenIdConnect(AuthSchemes.Oidc, externalAuthOptions.Oidc.DisplayName, options =>
+    {
+        options.SignInScheme = AuthSchemes.ExternalCookie;
+        options.Authority = externalAuthOptions.Oidc.Authority;
+        options.ClientId = externalAuthOptions.Oidc.ClientId;
+        options.ClientSecret = externalAuthOptions.Oidc.ClientSecret;
+        options.ResponseType = "code";
+        options.SaveTokens = true;
+        // Both Keycloak and Microsoft Entra ID are standards-compliant OIDC providers - the same
+        // generic handler and config shape works for either, only Authority/ClientId/
+        // ClientSecret above actually differ.
+    });
+}
 
 builder.Services.AddScoped<AuditSaveChangesInterceptor>();
 builder.Services.AddSingleton<SoftDeleteSaveChangesInterceptor>();
@@ -133,7 +226,22 @@ else
 }
 
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.AddSecurityDefinition("Bearer", new Microsoft.OpenApi.OpenApiSecurityScheme
+    {
+        Name = "Authorization",
+        Type = Microsoft.OpenApi.SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT",
+        In = Microsoft.OpenApi.ParameterLocation.Header,
+        Description = "Paste only the access token (no 'Bearer ' prefix).",
+    });
+    options.AddSecurityRequirement(_ => new Microsoft.OpenApi.OpenApiSecurityRequirement
+    {
+        [new Microsoft.OpenApi.OpenApiSecuritySchemeReference("Bearer", null)] = [],
+    });
+});
 
 builder.Services.AddGraphQLServer()
     .AddQueryType<SupportHub.Api.GraphQL.Query>()
@@ -143,9 +251,23 @@ var app = builder.Build();
 
 if (!isTesting)
 {
+    // Migrations, not EnsureCreated() - this project originally used EnsureCreated() when its
+    // only job was the initial schema, but EnsureCreated() does nothing at all against a
+    // database that already exists, even if the current model has since gained new tables. That
+    // was caught live: adding the whole Identity/auth schema and then starting the API against a
+    // LocalDB database that already existed from before produced "Invalid object name 'Roles'"
+    // the moment IdentitySeeder tried to query it - the new tables were simply never created.
+    // MigrateAsync() applies exactly the schema changes a model gained, which is also the only
+    // approach that works at all once this ships and already has real tenant data in it.
     using var scope = app.Services.CreateScope();
     var db = scope.ServiceProvider.GetRequiredService<SupportHubDbContext>();
-    db.Database.EnsureCreated();
+    await db.Database.MigrateAsync();
+}
+
+using (var seedScope = app.Services.CreateScope())
+{
+    var seedDb = seedScope.ServiceProvider.GetRequiredService<SupportHubDbContext>();
+    await IdentitySeeder.SeedAsync(seedDb);
 }
 
 if (app.Environment.IsDevelopment())
@@ -154,7 +276,9 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
+app.UseAuthentication();
 app.UseMiddleware<TenantResolutionMiddleware>();
+app.UseAuthorization();
 app.UseSerilogRequestLogging();
 
 app.MapHealthChecks("/health", new HealthCheckOptions
@@ -171,7 +295,7 @@ app.MapHealthChecks("/health", new HealthCheckOptions
 });
 
 app.MapControllers();
-app.MapGraphQL(); // tenant-scoped like everything else - TenantResolutionMiddleware runs before this too
+app.MapGraphQL().RequireAuthorization(); // tenant-scoped like everything else - derives tenant from the caller's JWT, same as any other protected endpoint
 
 app.Run();
 

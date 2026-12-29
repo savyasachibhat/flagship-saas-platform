@@ -3,7 +3,6 @@ using System.Net.Http.Json;
 using System.Text;
 using FluentAssertions;
 using SupportHub.Api.Domain.ValueObjects;
-using SupportHub.Api.Middleware;
 using SupportHub.Api.Models.Dtos;
 
 namespace SupportHub.Tests.Integration;
@@ -17,19 +16,11 @@ public class AttachmentTests : IClassFixture<CustomWebApplicationFactory>
         _client = factory.CreateClient();
     }
 
-    private HttpClient ClientFor(string tenantSlug)
-    {
-        _client.DefaultRequestHeaders.Remove(TenantResolutionMiddleware.TenantSlugHeaderName);
-        _client.DefaultRequestHeaders.Add(TenantResolutionMiddleware.TenantSlugHeaderName, tenantSlug);
-        return _client;
-    }
-
     [Fact]
     public async Task UploadingAFile_ThenDownloadingIt_RoundTripsTheExactSameBytes()
     {
         var slug = $"acme-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slug));
-        var client = ClientFor(slug);
+        var client = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slug);
 
         var customer = (await (await client.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
@@ -61,10 +52,8 @@ public class AttachmentTests : IClassFixture<CustomWebApplicationFactory>
     {
         var slugA = $"acme-{Guid.NewGuid():N}";
         var slugB = $"globex-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slugA));
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Globex Corp", slugB));
 
-        var clientA = ClientFor(slugA);
+        var clientA = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slugA);
         var customerA = (await (await clientA.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
         var ticketA = (await (await clientA.PostAsJsonAsync("/api/tickets",
@@ -78,7 +67,7 @@ public class AttachmentTests : IClassFixture<CustomWebApplicationFactory>
         var afterUpload = (await uploadResponse.Content.ReadFromJsonAsync<TicketResponse>())!;
         var attachmentId = afterUpload.Attachments.Single().Id;
 
-        var clientB = ClientFor(slugB);
+        var clientB = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Globex Corp", slugB);
         // Tenant B doesn't even know ticketA.Id exists (its own /api/tickets list never
         // included it - see TicketWorkflowTests), but this proves the download endpoint itself
         // also refuses a direct, guessed-URL request, not just that the list happens to omit it.

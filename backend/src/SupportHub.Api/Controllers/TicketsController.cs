@@ -1,6 +1,8 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SupportHub.Api.Application.Abstractions;
+using SupportHub.Api.Authorization;
 using SupportHub.Api.Domain.Entities;
 using SupportHub.Api.Domain.ValueObjects;
 using SupportHub.Api.Infrastructure.Persistence;
@@ -11,6 +13,7 @@ namespace SupportHub.Api.Controllers;
 
 [ApiController]
 [Route("api/tickets")]
+[Authorize]
 public class TicketsController(
     SupportHubDbContext db, ICurrentTenantService currentTenant, IAttachmentStorage attachmentStorage, ITicketSearchIndex searchIndex)
     : ControllerBase
@@ -156,6 +159,7 @@ public class TicketsController(
     }
 
     [HttpDelete("{id:guid}")]
+    [Authorize(Policy = Policies.CanDeleteTickets)]
     public async Task<IActionResult> Delete(Guid id, CancellationToken cancellationToken)
     {
         var ticket = await db.Tickets.FirstOrDefaultAsync(t => t.Id == new TicketId(id), cancellationToken);

@@ -2,7 +2,6 @@ using System.Net.Http.Json;
 using FluentAssertions;
 using SupportHub.Api.Controllers;
 using SupportHub.Api.Domain.ValueObjects;
-using SupportHub.Api.Middleware;
 using SupportHub.Api.Models.Dtos;
 
 namespace SupportHub.Tests.Integration;
@@ -26,19 +25,11 @@ public class NotificationTests : IClassFixture<CustomWebApplicationFactory>
         _client = factory.CreateClient();
     }
 
-    private HttpClient ClientFor(string tenantSlug)
-    {
-        _client.DefaultRequestHeaders.Remove(TenantResolutionMiddleware.TenantSlugHeaderName);
-        _client.DefaultRequestHeaders.Add(TenantResolutionMiddleware.TenantSlugHeaderName, tenantSlug);
-        return _client;
-    }
-
     [Fact]
     public async Task ClosingATicket_SendsARealNotificationToTheCustomer()
     {
         var slug = $"acme-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slug));
-        var client = ClientFor(slug);
+        var client = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slug);
 
         var customer = (await (await client.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
@@ -59,10 +50,8 @@ public class NotificationTests : IClassFixture<CustomWebApplicationFactory>
     {
         var slugA = $"acme-{Guid.NewGuid():N}";
         var slugB = $"globex-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slugA));
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Globex Corp", slugB));
 
-        var clientA = ClientFor(slugA);
+        var clientA = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slugA);
         var customerA = (await (await clientA.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
         var ticketA = (await (await clientA.PostAsJsonAsync("/api/tickets",
@@ -70,7 +59,7 @@ public class NotificationTests : IClassFixture<CustomWebApplicationFactory>
             .Content.ReadFromJsonAsync<TicketResponse>())!;
         await clientA.PostAsync($"/api/tickets/{ticketA.Id}/close", null);
 
-        var clientB = ClientFor(slugB);
+        var clientB = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Globex Corp", slugB);
         var notificationsVisibleToB = await clientB.GetFromJsonAsync<List<NotificationResponse>>("/api/notifications");
 
         notificationsVisibleToB.Should().NotContain(n => n.Recipient == "priya@acme.test");

@@ -1,6 +1,12 @@
-# Project 11 — SupportHub (Multi-Tenant SaaS Platform)
+# SupportHub — multi-tenant SaaS support platform (flagship)
 
-A multi-tenant customer support ticketing backend. This is project 11 of the [backend portfolio](../ROADMAP.md) — added after the original 10 projects and two production-hardening passes, in response to a final gap-check covering multi-tenancy, common SaaS business features, search, DDD, and GraphQL. See `../ROADMAP.md`'s "Remaining gap-check topics" section for how this project's scope was decided (and why the other items from that gap-check — SSO, SQL depth, gRPC/saga, frontend production topics, language internals — live elsewhere, not here).
+A multi-tenant customer support ticketing backend. This started as project 11 of the
+[backend learning-lab portfolio](https://github.com/savyasachibhat) (multi-tenancy, common SaaS
+business features, search, DDD, GraphQL) and is now being extended here, in its own standalone
+repo, into one of a small set of flagship projects meant to be deployed live and put on a resume —
+adding real authentication/RBAC/SSO, payments, caching, queues/background jobs, resilience,
+observability, a frontend, Docker, CI/CD, and Azure IaC on top of that original foundation. The
+original, un-extended version stays in the learning-lab repo as the simpler reference point.
 
 **Multi-tenancy is the architectural spine, not one feature among many.** Every other topic bundled into this project is framed as "what a tenant's support team actually needs": file attachments on tickets, Excel import of a customer list, a CSV export and a PDF report for a manager, email notifications when a ticket closes, an audit trail of who did what, search across a tenant's own tickets, and a GraphQL query surface for an admin dashboard. None of these are bolted on for coverage's sake — a real multi-tenant SaaS support product needs all of them.
 
@@ -12,40 +18,46 @@ A multi-tenant customer support ticketing backend. This is project 11 of the [ba
 - **Common SaaS business features**: file attachments (local-disk / Azure Blob), Excel import (ClosedXML) tolerant of bad rows, CSV export with real quoting, PDF reports (QuestPDF), simulated email/SMS/push notifications, audit logs, soft deletes
 - **Search**: a real, tested SQL-based default plus an Elasticsearch implementation (written, not live-verified — no Docker here)
 - **GraphQL** (HotChocolate) alongside the REST API, as a complementary query style, not a replacement
-- **Five genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
+- **Authentication, RBAC, and SSO**: JWT access + refresh tokens, a tenant-scoped `User`/`Role`/`Permission` model, and Google/GitHub/OIDC (Keycloak or Entra ID) external login — every business endpoint derives its tenant exclusively from the signed JWT, never a client-suppliable header (see "Authentication, RBAC, and SSO" below)
+- **Seven genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
 
 ## Architecture
 
 ```
-11-saas-platform/
+saas-platform/
   backend/
     src/SupportHub.Api/
       Domain/
         Abstractions/     Entity<TId>, AggregateRoot<TId>, IDomainEvent, ITenantScoped, ISoftDeletable
         Entities/          Tenant, Customer, Ticket (aggregate root), TicketComment, TicketAttachment,
                             AuditLogEntry, NotificationRecord
-        ValueObjects/      TenantId, TicketId, CustomerId, EmailAddress, TicketStatus, TicketPriority
+        Entities/Identity/ User, Role, Permission, UserRole, RolePermission, RefreshToken, ExternalLogin
+        ValueObjects/      TenantId, TicketId, CustomerId, UserId, EmailAddress, TicketStatus, TicketPriority
         Events/            TicketCreated/Resolved/Closed/Reopened/CommentAdded/EscalatedDomainEvent
       Application/
         Abstractions/      ICurrentTenantService, ICurrentUserService, IDomainEventHandler<T>,
-                            IDomainEventDispatcher, INotificationSender, ITicketSearchIndex
+                            IDomainEventDispatcher, INotificationSender, ITicketSearchIndex,
+                            IPasswordHasher, ITokenService, IExternalLoginService
         Notifications/     TicketClosedNotificationHandler, TicketEscalatedNotificationHandler
+      Authorization/       Permissions, Policies, PermissionRequirement/Handler, AuthSchemes
       Infrastructure/
         Persistence/       SupportHubDbContext, Audit/SoftDelete/DomainEventDispatch interceptors
         Tenancy/           CurrentTenantService, CurrentUserService
+        Identity/          PasswordHasher (BCrypt), TokenService (JWT), ExternalLoginService, IdentitySeeder
         Storage/           IAttachmentStorage - local disk (default) / Azure Blob
         ImportExport/      CustomerExcelImporter (ClosedXML), TicketCsvExporter (hand-written)
         Pdf/               TicketReportPdfGenerator (QuestPDF)
         Notifications/     SimulatedNotificationSender
         Search/            SqlLikeTicketSearchIndex (default) / ElasticsearchTicketSearchIndex
         BackgroundJobs/     TicketEscalationSweepService
-      GraphQL/             Query, Types/ - read-only, alongside the REST API
-      Controllers/         Tenants, Customers, Tickets, Notifications
-      Middleware/          TenantResolutionMiddleware
+      GraphQL/             Query, Types/ - read-only, alongside the REST API, RequireAuthorization()
+      Controllers/         Tenants, Auth, Customers, Tickets, Notifications
+      Middleware/          TenantResolutionMiddleware - header pre-auth, JWT claim once authenticated
+      Migrations/          EF Core migrations (InitialCreate) - not EnsureCreated(), see bug #6 below
     tests/SupportHub.Tests/
       Domain/              TicketTests - pure unit tests, no database
       Infrastructure/      MultiTenancyIsolationTests, AuditAndDomainEventTests (Sqlite)
-      Integration/         Full HTTP-level tests via WebApplicationFactory
+      Integration/         Full HTTP-level tests via WebApplicationFactory, incl. AuthTests, TestAuthHelper
   docker-compose.yml       Elasticsearch, for the search feature specifically (not run - no Docker)
 ```
 
@@ -124,9 +136,44 @@ event's runtime type via `IServiceProvider.GetServices`), not MediatR — `10-mi
 demonstrates that library elsewhere in this portfolio; a different technique here shows breadth
 instead of redundant coverage of the same package twice.
 
+## Authentication, RBAC, and SSO
+
+SupportHub originally had **no authentication at all** — tenant resolution trusted a plain
+`X-Tenant-Slug` header, fine for a learning-lab project but not for something meant to be live and
+public. Ported in and adapted from this portfolio's `01-auth-rbac` project, with one real design
+change the multi-tenancy requirement forced:
+
+**Every business endpoint derives its tenant exclusively from the signed JWT, never from a
+header.** `TenantResolutionMiddleware` now has two paths, and the split is a real security
+boundary, not a convenience: `/api/auth/*` (register/login/refresh/revoke/external-login) still
+reads `X-Tenant-Slug`, because there's genuinely no JWT yet at that point in the flow; every other,
+`[Authorize]`-protected endpoint reads the `tenant_id` claim off the authenticated `ClaimsPrincipal`
+instead. A client presenting a valid JWT for Tenant A alongside an `X-Tenant-Slug` header for
+Tenant B still only ever sees Tenant A's data — proven directly by a dedicated test
+(`ATenantsJwtCannotBeUsedToReadAnotherTenantsData_EvenWithThatTenantsHeaderAlsoSet`) that sends
+exactly that mismatched combination and asserts the header is simply ignored.
+
+**Users are tenant-scoped like everything else.** `User` implements the same `ITenantScoped`
+interface `Customer`/`Ticket` already did, so it picks up the identical generic, reflection-driven
+query filter in `SupportHubDbContext` automatically — no separate isolation mechanism for auth data
+than for business data. The first person to register for a brand new tenant becomes its
+`TenantAdmin`; everyone after that gets the default `Agent` role (a deliberate scope
+simplification — a real product would let an existing admin invite teammates explicitly instead).
+`Role`/`Permission` stay a shared, platform-wide catalog (`TenantAdmin`/`Agent`/`Viewer`, mapped to
+`tickets.*`/`customers.*`/`tenant.manage` permissions) — what varies per user is which tenant they
+belong to, not the catalog itself.
+
+**SSO**: the same "ready to connect, not pre-connected" pattern as Blob Storage/Elasticsearch —
+Google, GitHub, and one generic OIDC handler (shared by Keycloak and Microsoft Entra ID) are only
+registered if their own config is non-empty. External sign-in never authenticates an API request
+directly; it only signs a short-lived `ExternalCookie`, which `AuthController`'s callback endpoint
+exchanges for the same JWT/refresh pair `/api/auth/login` issues. The same external account (e.g.
+one Google user) can be linked to a *different* `User` in each tenant it's invited into — the
+unique index is `(Provider, ProviderKey, TenantId)`, not just `(Provider, ProviderKey)`.
+
 ## Real bugs found (not just features that happened to work)
 
-Five genuine bugs, each found by actually running something and checking, not by assuming a
+Seven genuine bugs, each found by actually running something and checking, not by assuming a
 plausible-sounding pattern was correct:
 
 1. **Infinite recursion in SaveChangesInterceptor, caught before it shipped.** A throwaway console
@@ -160,30 +207,54 @@ plausible-sounding pattern was correct:
    `Program.cs`) did. Confirmed by re-running the live app and checking the startup log was actually
    clean — the first fix attempt looked complete after a successful test run, but the warning was
    still there until checked live a second time.
+6. **`EnsureCreated()` silently does nothing against a database that already exists**, even if the
+   current model has since gained entirely new tables — caught only by actually running the app
+   against a real, persisted SQL Server LocalDB database (the 47-test suite's InMemory/Sqlite
+   providers both always start from nothing, so neither could have caught this). Adding the whole
+   auth schema and starting the API against the LocalDB database that already existed from before
+   produced `Invalid object name 'Roles'` the instant `IdentitySeeder` queried it — the new tables
+   were never created at all. Fixed properly, not papered over: switched to real EF Core
+   migrations (`dotnet ef migrations add InitialCreate` + `Database.MigrateAsync()`), which is also
+   the only approach that keeps working once this has real tenant data in it.
+7. **Comparing `.Value` on a converted value-object property inside a `WHERE` predicate doesn't
+   translate to SQL Server**, even though the exact same comparison compiles fine and passes every
+   test. `u.Email.Value == request.Email` (comparing a validated `EmailAddress` value object's own
+   property) works against EF Core's InMemory provider — which evaluates expressions far more
+   leniently — and in a `SELECT` projection, but threw `could not be translated` against real SQL
+   Server inside `AnyAsync`/`FirstOrDefaultAsync`, found only by actually calling `/api/auth/register`
+   and `/api/auth/login` against the live app. Fixed by comparing the whole converted value
+   (`u.Email == new EmailAddress(request.Email)`) instead — EF's registered `HasConversion` already
+   knows how to translate that; reaching into `.Value` first does not.
 
 ## API reference
 
 | Method | Route | Notes |
 |---|---|---|
 | POST | `/api/tenants` | Not tenant-scoped (exempt from `X-Tenant-Slug`) — creates a new tenant |
-| GET / POST | `/api/customers` | List / create customers |
-| DELETE | `/api/customers/{id}` | Soft delete |
+| POST | `/api/auth/register` | Tenant resolved via `X-Tenant-Slug` header (no JWT yet) — first user in a tenant becomes `TenantAdmin`, everyone after that `Agent` |
+| POST | `/api/auth/login` \| `/refresh` \| `/revoke` | JWT access + refresh token issuance/rotation/revocation |
+| GET | `/api/auth/external-login/{provider}` | Kicks off the Google/GitHub/OIDC redirect — 500s if that provider isn't configured |
+| GET | `/api/auth/external-login-callback` | Exchanges a completed external sign-in for the same JWT/refresh pair `/login` issues |
+| GET / POST | `/api/customers` | List / create customers — `[Authorize]` |
+| DELETE | `/api/customers/{id}` | Soft delete — requires `customers.delete` permission |
 | POST | `/api/customers/import` | Excel (.xlsx) import — tolerant of individual bad rows |
-| GET / POST | `/api/tickets` | List / create tickets |
+| GET / POST | `/api/tickets` | List / create tickets — `[Authorize]` |
 | GET | `/api/tickets/{id}` | Single ticket, with comments + attachments |
 | POST | `/api/tickets/{id}/comments` | Add a comment |
 | POST | `/api/tickets/{id}/resolve` \| `/close` \| `/reopen` | Status transitions |
-| DELETE | `/api/tickets/{id}` | Soft delete |
+| DELETE | `/api/tickets/{id}` | Soft delete — requires `tickets.delete` permission |
 | POST | `/api/tickets/{id}/attachments` | File upload (multipart) |
 | GET | `/api/tickets/{id}/attachments/{attachmentId}` | File download |
 | GET | `/api/tickets/export` | CSV export of all tickets |
 | GET | `/api/tickets/{id}/report.pdf` | PDF ticket summary report |
 | GET | `/api/tickets/search?q=` | Full-text search (SQL-LIKE default, or Elasticsearch if configured) |
 | GET | `/api/notifications` | Read-only — see what notifications were actually sent |
-| POST | `/graphql` | GraphQL query surface — `tickets`, `ticket(id)`, `customers` |
+| POST | `/graphql` | GraphQL query surface — `tickets`, `ticket(id)`, `customers` — `RequireAuthorization()` |
 
-Every endpoint except `POST /api/tenants` requires an `X-Tenant-Slug` header. An optional
-`X-User-Name` header attributes audit log entries (defaults to `"anonymous"`).
+`POST /api/tenants` and every `/api/auth/*` endpoint resolve tenant from an `X-Tenant-Slug`
+header (there's no JWT yet). Every other endpoint is `[Authorize]`-protected and derives tenant
+**exclusively** from the authenticated JWT's `tenant_id` claim — a header is never trusted for
+tenant identity once a JWT exists, see "Authentication, RBAC, and SSO" above for why.
 
 ## Running it locally
 
@@ -191,17 +262,22 @@ Every endpoint except `POST /api/tenants` requires an `X-Tenant-Slug` header. An
 cd backend/src/SupportHub.Api
 dotnet run
 ```
-Uses SQL Server LocalDB by default (connection string in `appsettings.json`), applies migrations and
-seeds nothing automatically — create your first tenant via `POST /api/tenants`. Swagger at
-`/swagger`, GraphQL (Banana Cake Pop IDE) at `/graphql` in the browser.
+Uses SQL Server LocalDB by default (connection string in `appsettings.json`), applies EF Core
+migrations on startup. Create a tenant (`POST /api/tenants`), then register its first user
+(`POST /api/auth/register` with an `X-Tenant-Slug` header — becomes `TenantAdmin` automatically),
+then log in (`POST /api/auth/login`) to get a JWT for every other endpoint. Swagger (with a
+"paste your access token" Bearer auth box) at `/swagger`, GraphQL (Banana Cake Pop IDE) at
+`/graphql` in the browser.
 
 ```bash
 cd backend/tests/SupportHub.Tests
 dotnet test
 ```
-41 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
+47 tests, no external dependencies needed — unit tests for the `Ticket` aggregate, Sqlite-backed
 tests for multi-tenancy/audit/domain-event behavior, and full HTTP-level integration tests
-(`WebApplicationFactory`, in-memory database) covering every feature above, including file
+(`WebApplicationFactory`, in-memory database) covering every feature above plus the full auth
+flow (register/login/refresh/revoke, RBAC enforcement, the cross-tenant-JWT-vs-header isolation
+proof), including file
 upload/download byte-for-byte round-tripping, CSV quoting, Excel import error handling, real PDF
 generation, real notification delivery, and the GraphQL DI-scope fix.
 
@@ -217,6 +293,8 @@ generation, real notification delivery, and the GraphQL DI-scope fix.
 | Search (SQL fallback) | Case-insensitive substring match, tenant-isolated, verified via real HTTP requests | — |
 | Search (Elasticsearch) | Compiles against the real installed client package | Actual indexing/query behavior — no Docker/Elasticsearch instance in this environment |
 | GraphQL | Real query execution verified live against real SQL Server, after fixing the DI-scope bug | Mutations (deliberately REST-only, not attempted) |
+| JWT auth + RBAC | Full register → login → protected-endpoint → refresh → revoke flow, verified live against real SQL Server (not just the in-memory test host) — includes the cross-tenant JWT-vs-header isolation proof and role-based 403 on delete | — |
+| SSO (Google/GitHub/OIDC) | The unregistered-provider failure mode verified live (500 with an explicit, actionable error — confirmed exactly matches `01-auth-rbac`'s own documented behavior); the account-linking logic (`ExternalLoginService`) is unit-tested directly with simulated claims | A full real OAuth consent-screen round trip — needs a real registered Google/GitHub/Keycloak app, not available in this environment |
 
 ## Tools, packages & software
 
@@ -243,6 +321,9 @@ generation, real notification delivery, and the GraphQL DI-scope fix.
 | `QuestPDF` | `2026.9.2` | PDF report generation — Community license (free under $1M annual revenue, covers this personal project; verified directly against its 2026 relicensing, not assumed from an older MIT-era recollection) |
 | `Elastic.Clients.Elasticsearch` | `9.6.2` | Official Elastic client — Apache 2.0 |
 | `HotChocolate.AspNetCore` | `16.8.3` | GraphQL server — MIT licensed (verified directly, given this portfolio's prior experience with a different library's 2025 relicensing) |
+| `Microsoft.AspNetCore.Authentication.JwtBearer` | `11.0.1` | JWT bearer authentication |
+| `Microsoft.AspNetCore.Authentication.Google` / `AspNet.Security.OAuth.GitHub` / `Microsoft.AspNetCore.Authentication.OpenIdConnect` | `11.0.1` each | SSO — Google, GitHub, and the generic OIDC handler shared by Keycloak/Entra ID |
+| `BCrypt.Net-Next` | `4.2.0` | Password hashing |
 
 **Backend testing packages**
 

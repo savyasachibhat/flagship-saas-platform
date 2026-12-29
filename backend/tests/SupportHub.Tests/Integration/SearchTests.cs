@@ -1,7 +1,6 @@
 using System.Net.Http.Json;
 using FluentAssertions;
 using SupportHub.Api.Domain.ValueObjects;
-using SupportHub.Api.Middleware;
 using SupportHub.Api.Models.Dtos;
 
 namespace SupportHub.Tests.Integration;
@@ -21,19 +20,11 @@ public class SearchTests : IClassFixture<CustomWebApplicationFactory>
         _client = factory.CreateClient();
     }
 
-    private HttpClient ClientFor(string tenantSlug)
-    {
-        _client.DefaultRequestHeaders.Remove(TenantResolutionMiddleware.TenantSlugHeaderName);
-        _client.DefaultRequestHeaders.Add(TenantResolutionMiddleware.TenantSlugHeaderName, tenantSlug);
-        return _client;
-    }
-
     [Fact]
     public async Task SearchingBySubjectSubstring_FindsTheMatchingTicket_NotUnrelatedOnes()
     {
         var slug = $"acme-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slug));
-        var client = ClientFor(slug);
+        var client = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slug);
 
         var customer = (await (await client.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
@@ -52,15 +43,13 @@ public class SearchTests : IClassFixture<CustomWebApplicationFactory>
     {
         var slugA = $"acme-{Guid.NewGuid():N}";
         var slugB = $"globex-{Guid.NewGuid():N}";
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Acme Corp", slugA));
-        await _client.PostAsJsonAsync("/api/tenants", new CreateTenantRequest("Globex Corp", slugB));
 
-        var clientA = ClientFor(slugA);
+        var clientA = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Acme Corp", slugA);
         var customerA = (await (await clientA.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Priya Sharma", "priya@acme.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
         await clientA.PostAsJsonAsync("/api/tickets", new CreateTicketRequest(customerA.Id, "Shared keyword: printer", "desc", TicketPriority.Low));
 
-        var clientB = ClientFor(slugB);
+        var clientB = await TestAuthHelper.CreateTenantWithAuthenticatedClientAsync(_client, "Globex Corp", slugB);
         var customerB = (await (await clientB.PostAsJsonAsync("/api/customers", new CreateCustomerRequest("Rohan Verma", "rohan@globex.test")))
             .Content.ReadFromJsonAsync<CustomerResponse>())!;
         await clientB.PostAsJsonAsync("/api/tickets", new CreateTicketRequest(customerB.Id, "Shared keyword: printer too", "desc", TicketPriority.Low));
