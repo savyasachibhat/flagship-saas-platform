@@ -80,6 +80,20 @@ builder.Services.AddHttpContextAccessor();
 builder.Services.AddControllers()
     .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
 
+// The Angular dev server (localhost:4200) and the deployed Static Web App origin are different
+// origins from this API, so every fetch from the frontend is cross-origin - confirmed live: with
+// no CORS policy at all, the browser blocked even the pre-auth GET /api/tenants call with "No
+// 'Access-Control-Allow-Origin' header is present", before the frontend ever got a chance to send
+// a request the backend itself would've rejected for any auth reason. AllowCredentials isn't
+// needed - the frontend sends the JWT as an Authorization header, not a cookie.
+const string FrontendCorsPolicy = "Frontend";
+var allowedCorsOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy(FrontendCorsPolicy, policy =>
+        policy.WithOrigins(allowedCorsOrigins).AllowAnyHeader().AllowAnyMethod());
+});
+
 // OpenTelemetry - ready to connect, not pre-connected, same pattern as every other optional
 // integration here: OTLP export only turns on once an endpoint is actually configured, and the
 // console exporter is an opt-in local-dev convenience. Ported from 10-microservices, where the
@@ -477,6 +491,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseMiddleware<CorrelationIdMiddleware>();
+app.UseCors(FrontendCorsPolicy);
 app.UseAuthentication();
 app.UseMiddleware<TenantResolutionMiddleware>();
 app.UseAuthorization();

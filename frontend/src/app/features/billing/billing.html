@@ -1,0 +1,58 @@
+<div class="page-header">
+  <h1>Billing</h1>
+</div>
+
+@if (loading()) {
+  <p class="muted">Loading billing information...</p>
+} @else {
+  <h2>Current subscription</h2>
+  @if (subscription(); as sub) {
+    <div class="card subscription-card">
+      <p><strong>{{ sub.planName }}</strong> &mdash; <span class="badge">{{ sub.status }}</span></p>
+      <p class="muted">
+        {{ formatPrice(sub.amountInPaise, sub.currency) }} &middot; created {{ sub.createdAtUtc | date: 'medium' }}
+        @if (sub.activatedAtUtc) {
+          &middot; activated {{ sub.activatedAtUtc | date: 'medium' }}
+        }
+      </p>
+    </div>
+  } @else {
+    <div class="card subscription-card">
+      <p>No active subscription yet &mdash; you're on the free Starter plan.</p>
+    </div>
+  }
+
+  <h2>Plans</h2>
+  <div class="field billing-email-field">
+    <label for="billingEmail">Billing email</label>
+    <input id="billingEmail" name="billingEmail" type="email" [(ngModel)]="billingEmail" />
+  </div>
+
+  @if (checkoutError(); as error) {
+    <p class="form-error">{{ error }}</p>
+  }
+
+  @if (checkoutResult(); as result) {
+    <div class="card checkout-result">
+      <p>Checkout session created: <code>{{ result.stripeSessionId }}</code></p>
+      <p class="muted">Redirect URL: {{ result.checkoutUrl }}</p>
+    </div>
+  }
+
+  <div class="plans-grid">
+    @for (plan of plans(); track plan.id) {
+      <div class="card plan-card">
+        <h3>{{ plan.name }}</h3>
+        <p class="muted">{{ plan.description }}</p>
+        <p class="plan-price">{{ formatPrice(plan.priceInPaise, plan.currency) }} / {{ plan.billingPeriodLabel }}</p>
+        <button
+          class="btn"
+          [disabled]="checkingOutPlanId() === plan.id || !billingEmail"
+          (click)="checkout(plan.id)"
+        >
+          {{ checkingOutPlanId() === plan.id ? 'Starting checkout...' : 'Subscribe' }}
+        </button>
+      </div>
+    }
+  </div>
+}

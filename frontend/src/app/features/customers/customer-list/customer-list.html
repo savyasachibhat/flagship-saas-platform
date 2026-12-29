@@ -1,0 +1,70 @@
+<div class="page-header">
+  <h1>Customers</h1>
+  <div class="actions">
+    <label class="btn btn-ghost file-btn">
+      Import Excel
+      <input type="file" accept=".xlsx" (change)="onImportFileSelected($event)" hidden />
+    </label>
+    <button class="btn" (click)="showCreateForm.set(!showCreateForm())">
+      {{ showCreateForm() ? 'Cancel' : 'New customer' }}
+    </button>
+  </div>
+</div>
+
+@if (importSummary(); as summary) {
+  <div class="card import-summary">
+    <p>Imported {{ summary.importedCount }} customer(s), {{ summary.failedCount }} row(s) failed.</p>
+    @if (summary.errors.length > 0) {
+      <ul>
+        @for (error of summary.errors; track error.rowNumber) {
+          <li>Row {{ error.rowNumber }}: {{ error.error }}</li>
+        }
+      </ul>
+    }
+  </div>
+}
+
+@if (showCreateForm()) {
+  <form class="card create-form" (ngSubmit)="createCustomer()">
+    <div class="field">
+      <label for="name">Name</label>
+      <input id="name" name="name" type="text" [(ngModel)]="newCustomer.name" required />
+    </div>
+    <div class="field">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" [(ngModel)]="newCustomer.email" required />
+    </div>
+    <button type="submit" class="btn" [disabled]="!newCustomer.name || !newCustomer.email">Create customer</button>
+  </form>
+}
+
+@if (loading()) {
+  <p class="muted">Loading customers...</p>
+} @else if (customers().length === 0) {
+  <p class="muted">No customers yet.</p>
+} @else {
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Email</th>
+        <th>Created</th>
+        @if (auth.hasPermission('customers.delete')) {
+          <th></th>
+        }
+      </tr>
+    </thead>
+    <tbody>
+      @for (customer of customers(); track customer.id) {
+        <tr>
+          <td>{{ customer.name }}</td>
+          <td>{{ customer.email }}</td>
+          <td>{{ customer.createdAtUtc | date: 'medium' }}</td>
+          @if (auth.hasPermission('customers.delete')) {
+            <td><button class="btn btn-danger btn-sm" (click)="deleteCustomer(customer.id)">Delete</button></td>
+          }
+        </tr>
+      }
+    </tbody>
+  </table>
+}

@@ -1,0 +1,63 @@
+<p><a routerLink="/tickets">&larr; Back to tickets</a></p>
+
+@if (loading()) {
+  <p class="muted">Loading ticket...</p>
+} @else if (ticket(); as t) {
+  <div class="page-header">
+    <div>
+      <h1>{{ t.subject }}</h1>
+      <p>
+        <span [class]="statusBadgeClass(t.status)">{{ t.status }}</span>
+        <span [class]="priorityBadgeClass(t.priority)">{{ t.priority }}</span>
+      </p>
+    </div>
+    <div class="actions">
+      @if (t.status === 'Open' || t.status === 'InProgress') {
+        <button class="btn btn-ghost" (click)="resolve()">Resolve</button>
+      }
+      @if (t.status === 'Open' || t.status === 'InProgress' || t.status === 'Resolved') {
+        <button class="btn" (click)="close()">Close</button>
+      }
+      @if (t.status === 'Closed') {
+        <button class="btn btn-ghost" (click)="reopen()">Reopen</button>
+      }
+      <button class="btn btn-ghost" (click)="downloadReport()">Download PDF report</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <p>{{ t.description }}</p>
+    <p class="muted">Created {{ t.createdAtUtc | date: 'medium' }} · Last activity {{ t.lastActivityAtUtc | date: 'medium' }}</p>
+  </div>
+
+  <h2>Comments</h2>
+  @if (t.comments.length === 0) {
+    <p class="muted">No comments yet.</p>
+  }
+  @for (comment of t.comments; track comment.createdAtUtc) {
+    <div class="card comment">
+      <strong>{{ comment.author }}</strong>
+      <span class="muted">{{ comment.createdAtUtc | date: 'short' }}</span>
+      <p>{{ comment.body }}</p>
+    </div>
+  }
+
+  <form class="comment-form" (ngSubmit)="addComment()">
+    <textarea name="commentBody" rows="2" placeholder="Add a comment..." [(ngModel)]="commentBody" required></textarea>
+    <button type="submit" class="btn btn-sm" [disabled]="!commentBody.trim()">Add comment</button>
+  </form>
+
+  <h2>Attachments</h2>
+  @if (t.attachments.length === 0) {
+    <p class="muted">No attachments yet.</p>
+  }
+  <ul class="attachments">
+    @for (attachment of t.attachments; track attachment.id) {
+      <li>
+        <button class="link-button" (click)="downloadAttachment(attachment.id, attachment.fileName)">{{ attachment.fileName }}</button>
+        <span class="muted">({{ attachment.sizeInBytes }} bytes)</span>
+      </li>
+    }
+  </ul>
+  <input type="file" (change)="onFileSelected($event)" />
+}

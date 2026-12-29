@@ -1,0 +1,33 @@
+<div class="shell">
+  <aside class="sidebar">
+    <h1 class="brand">SupportHub</h1>
+    <nav>
+      <ul>
+        <li><a routerLink="/tickets" routerLinkActive="active">Tickets</a></li>
+        <li><a routerLink="/customers" routerLinkActive="active">Customers</a></li>
+        <li><a routerLink="/billing" routerLinkActive="active">Billing</a></li>
+      </ul>
+    </nav>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      @if (errorNotifier.message(); as message) {
+        <div class="error-banner" (click)="errorNotifier.dismiss()">{{ message }}</div>
+      }
+      @if (auth.currentUser(); as user) {
+        <span class="user-info">
+          {{ user.email }}
+          @if (user.roles.includes('TenantAdmin')) {
+            <span class="role-tag">Admin</span>
+          }
+        </span>
+      }
+      <button class="btn-ghost" (click)="logout()">Log out</button>
+    </header>
+
+    <main class="content">
+      <router-outlet />
+    </main>
+  </div>
+</div>

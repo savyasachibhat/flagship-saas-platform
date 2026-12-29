@@ -23,7 +23,8 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 - **Redis distributed caching**: cache-aside over the hottest read path in the API (tenant-by-slug resolution) and the plan catalog, deliberately **not** applied to ticket search (genuinely volatile data) — ported from `04-url-shortener-caching`, see "Caching" below
 - **Queues and background jobs**: the outbox pattern + a message bus (Azure Service Bus, ready to connect, with a fully functional in-memory default) for subscription-activated welcome notifications, ported from `10-microservices`; a Hangfire recurring job (daily tenant digest), a deliberately different tool than the existing `TicketEscalationSweepService` timer loop — see "Queues and background jobs" below
 - **Observability**: OpenTelemetry tracing + metrics (ASP.NET Core/HttpClient/.NET runtime auto-instrumentation plus custom business counters), correlation IDs tying logs and traces together, ported from `10-microservices` — see "Observability" below
-- **Twelve genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
+- **An Angular admin dashboard**: zoneless, standalone-component frontend covering auth (signup/login/JWT refresh), tickets (list/search/detail/comments/attachments/status transitions/CSV export/PDF report), customers (list/create/delete/Excel import), and billing (plan catalog/subscription status/checkout) — see "Frontend" below
+- **Fourteen genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
 
 ## Architecture
 
@@ -81,6 +82,22 @@ saas-platform/
                             CorrelationIdTests, TestAuthHelper, StripeTestEvents (genuine Stripe-
                             signed test payloads)
   docker-compose.yml       Elasticsearch, for the search feature specifically (not run - no Docker)
+  frontend/
+    src/app/
+      core/
+        models/            TypeScript interfaces mirroring the backend's DTOs (auth/ticket/customer/billing)
+        services/           AuthService, TicketsService, CustomersService, BillingService, ErrorNotifier
+        interceptors/        authInterceptor (tenant-slug header pre-auth / JWT bearer post-auth, silent
+                             refresh-then-retry-once on 401), errorInterceptor (global error banner)
+        guards/              authGuard (functional CanActivateFn)
+        utils/               jwt.ts (claim decode/normalize), download.ts (blob-download trigger)
+      layout/app-shell/      Sidebar + topbar shell, wraps every authenticated route
+      features/
+        login/ signup/       Tenant + first-admin signup, login
+        tickets/              ticket-list (search, create, CSV export), ticket-detail (comments,
+                              attachments, status transitions, PDF report)
+        customers/            customer-list (create, delete, Excel import)
+        billing/              Plan catalog, current subscription, checkout
 ```
 
 Dependency direction: `Domain` depends on nothing. `Application` depends only on `Domain` and its own
@@ -324,9 +341,58 @@ same request's log line carries both that correlation id *and* the matching real
 proving logs and traces are genuinely correlated, not just two independent identifiers that
 happen to both exist.
 
+## Frontend
+
+An Angular 22 admin dashboard — zoneless (no `zone.js` anywhere, signals for state), standalone
+components, `@for`/`@if` control-flow syntax, functional interceptors/guards. No component
+library and no SCSS: plain CSS, global shared classes (`.btn`/`.card`/`.field`/badges) in
+`src/styles.css`, matching this portfolio's own convention — deliberately not reusing the other
+projects' vendored `ui-kit`, to keep this standalone repo free of an unnecessary dependency.
+
+- **Auth**: signup (creates a tenant + its first `TenantAdmin` user in one flow:
+  `POST /api/tenants` → `POST /api/auth/register` → `/login`, chained via RxJS `switchMap`),
+  login, and a silent-refresh-then-retry-once interceptor — a 401 triggers one `POST
+  /api/auth/refresh` attempt before falling back to `/login`, mirrored by the backend's own
+  access/refresh token design.
+- **The same tenant-resolution split the backend enforces is mirrored client-side, not just
+  trusted to work by accident**: `authInterceptor` attaches `X-Tenant-Slug` only to
+  `/api/auth/*`/`/api/tenants` (pre-authentication, no JWT yet) and a `Bearer` token to every
+  other request — the exact same two-path split as `TenantResolutionMiddleware` on the backend.
+- **Tickets**: list + search (switches between `GET /api/tickets` and `/search?q=` based on
+  whether the query box is non-empty), create, a detail view with comments, attachment
+  upload/download, status transitions (Resolve/Close/Reopen — see bug #14 below for the real
+  lifecycle bug this surfaced), a PDF report download, and a CSV export of the whole list.
+- **Customers**: list, create, delete (gated behind the `customers.delete` permission from the
+  JWT, same permission the backend's own `[Authorize(Policy = Policies.CanDeleteCustomers)]`
+  enforces — hiding the button client-side is a UX nicety, not a security boundary; the backend
+  still enforces it either way), and Excel import with a per-row error summary.
+- **Billing**: the plan catalog, current subscription status (a 404 is the normal "still on the
+  free Starter plan" case, mapped to `null` in `BillingService`, not treated as an error), and a
+  checkout flow that attaches a fresh `Idempotency-Key: crypto.randomUUID()` header per attempt —
+  honestly surfaces "Checkout could not reach Stripe" rather than a raw 500 when (as in this
+  environment) no live Stripe account is configured.
+- **File downloads go through `HttpClient`, never a plain `<a href>`.** A bearer token cannot be
+  attached to a plain anchor navigation — the browser sends no custom headers on a simple link
+  click or download. Every "download" (ticket attachments, the PDF report, the CSV export) is a
+  normal authenticated `HttpClient` request with `responseType: 'blob'` (so the auth interceptor
+  applies exactly like any other request), then a browser download is triggered manually via
+  `URL.createObjectURL(blob)` + a dynamically created, immediately-clicked `<a>` +
+  `URL.revokeObjectURL()` — encapsulated once in `triggerBlobDownload()`, not reimplemented per
+  feature.
+
+**Verified live against the real running backend, not just `ng build`/the scaffolded test host**:
+started both `dotnet run` (port 5280) and `ng serve` (port 4200) and drove the app with a
+real headless-Chromium Playwright script (not just manual clicking) through: signup → tenant +
+admin creation → login redirect → create a customer → create a ticket → search for it → add a
+comment → upload an attachment → download the PDF report → export tickets to CSV → Resolve →
+Close → Reopen → Close again → delete the customer → log out. This is what actually found bugs
+#13 and #14 below — the scaffolded `WebApplicationFactory`-based backend test suite runs
+same-origin by construction and has no browser in the loop, so neither bug was reachable from
+`dotnet test` at all.
+
 ## Real bugs found (not just features that happened to work)
 
-Twelve genuine bugs, each found by actually running something and checking, not by assuming a
+Fourteen genuine bugs, each found by actually running something and checking, not by assuming a
 plausible-sounding pattern was correct:
 
 1. **Infinite recursion in SaveChangesInterceptor, caught before it shipped.** A throwaway console
@@ -436,6 +502,39 @@ plausible-sounding pattern was correct:
     recurring job is genuinely registered in SQL Server storage (confirmed via Hangfire's own
     `/hangfire/recurring` page), and the dashboard itself correctly 401s without a JWT and 200s
     with one.
+13. **No CORS policy existed at all, found the moment a real browser (not `dotnet test`, not
+    curl) called the API from a different origin.** The Angular dev server runs on
+    `localhost:4200`, the API on `localhost:5280` — genuinely cross-origin. The very first
+    Playwright run of the frontend against the live backend failed at the signup screen with
+    `Access to fetch at 'http://localhost:5280/api/tenants' from origin 'http://localhost:4200'
+    has been blocked by CORS policy: ... No 'Access-Control-Allow-Origin' header is present`,
+    before the backend ever got a chance to accept or reject the request for any auth reason —
+    every single API call from the browser was blocked, the backend's 59 backend tests never
+    exercise a real browser so this was invisible to the whole test suite. Fixed by registering
+    a named CORS policy (`builder.Services.AddCors(...)`, origins read from the new
+    `Cors:AllowedOrigins` config section, defaulting to `http://localhost:4200`) and
+    `app.UseCors(...)` placed before `UseAuthentication()`/`UseAuthorization()` — re-verified
+    live immediately after: the same Playwright run proceeded past signup with zero CORS errors
+    in the browser console.
+14. **The ticket-detail page offered "Reopen" on a `Resolved` ticket and hid "Close" — exactly
+    backwards from what the backend's own `Ticket` aggregate allows**, found by a second,
+    deliberately more thorough Playwright pass that actually exercised the full status lifecycle
+    (not just Resolve once and stop). Clicking "Reopen" on a Resolved ticket 409'd
+    (`Ticket {id} is not closed, so it cannot be reopened` — `Ticket.Reopen()` only accepts
+    `Closed`, confirmed by reading the domain entity directly, not guessed from the symptom) and
+    the status visibly never changed, with an uncaught `HttpErrorResponse` logged to the browser
+    console on top (the global error banner still showed a message — `errorInterceptor` reports
+    every non-401 failure — but the `.subscribe()` call in `TicketDetail.reopen()` has no local
+    error handler, so RxJS additionally logs the unhandled subscribe error by default). The
+    domain truth, read directly from `Ticket.cs`: `Resolve()` only accepts `Open`/`InProgress`,
+    `Close()` accepts `Open`/`InProgress`/**`Resolved`**, and `Reopen()` only accepts `Closed` —
+    the template's conditionals had `Close` gated to `Open`/`InProgress` only and `Reopen` gated
+    to `Closed`/`Resolved` both, the exact inverse of what `Close()`/`Reopen()` actually allow.
+    Fixed by correcting the three conditionals to match the aggregate's real transition rules;
+    re-verified live with a Playwright run that drives the complete cycle (Open → Resolve →
+    Close → Reopen → Open) and asserts the correct button is visible at every single step, not
+    just that the final state looks right — this exact regression is now also covered by a
+    dedicated `ticket-detail.spec.ts` unit test, so it can't silently return.
 
 ## API reference
 
@@ -519,6 +618,26 @@ To exercise checkout against a *real* Stripe account: create a free test-mode ac
 [Stripe CLI](https://docs.stripe.com/stripe-cli) (`stripe listen --forward-to localhost:5280/api/webhooks/stripe`)
 to forward real webhook events to this running app locally.
 
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm start      # ng serve, http://localhost:4200
+```
+Expects the backend running at `http://localhost:5280` (`src/environments/environment.ts`). Sign
+up a new tenant at `/signup` (creates the tenant + its first `TenantAdmin` user in one flow), or
+log in an existing one at `/login`.
+
+```bash
+cd frontend
+npm test       # ng test, Vitest - no browser/Docker needed
+```
+8 tests: the JWT-claim decode/normalize utility (single-claim-vs-array-claim shape, malformed
+tokens), the `App` root component, and `ticket-detail.spec.ts`'s three-case coverage of exactly
+which action button (Resolve/Close/Reopen) is correct for each ticket status — the dedicated
+regression test for bug #14.
+
 ## What's verified live vs. not
 
 | Feature | Verified | Not yet verified |
@@ -543,6 +662,9 @@ to forward real webhook events to this running app locally.
 | OpenTelemetry tracing | **Fully live-verified**: ran the app with a real console exporter and confirmed genuine `Activity` spans print for real HTTP requests, with correct `service.name`/`http.route`/status code and a real W3C trace id | OTLP export to a real collector (Jaeger, Azure Monitor, etc.) — no collector running in this environment |
 | OpenTelemetry metrics | Runtime instrumentation confirmed live (real `dotnet.exceptions` counts observed reacting to the Redis circuit-breaker activity); business counters (`SupportHubMetrics`) are exercised by every ticket/billing test but not independently asserted on | The periodic metrics console/OTLP export itself (default ~60s flush interval) — not waited out live in this environment |
 | Correlation IDs | **Fully live-verified**: sent a custom `X-Correlation-Id`, confirmed it round-trips in the response header, and confirmed that exact request's log line carries both that correlation id and the real matching OpenTelemetry trace id | — |
+| Frontend — auth, tickets, customers, billing UI | **Fully live-verified with a real headless-Chromium Playwright script against both the real running backend and frontend** (not the scaffolded test host, not manual clicking): signup → login redirect → create customer → create ticket → search → comment → attachment upload/download → PDF report → CSV export → the full Resolve/Close/Reopen lifecycle → delete customer → logout — this is what found bugs #13 and #14 | A real OAuth consent screen for SSO login from the frontend (same caveat as the backend's own SSO row) |
+| Frontend — CORS | **Fully live-verified**: confirmed the pre-fix failure mode directly (`No 'Access-Control-Allow-Origin' header`, every request blocked) and confirmed the fix with a clean Playwright run afterward | A real deployed origin (Azure Static Web App) calling the real deployed API — not deployed yet |
+| Frontend — checkout | Honest degraded-mode message ("Checkout could not reach Stripe") verified live against the real backend with no Stripe key configured | A real Stripe-hosted checkout redirect — no Stripe account connected, same caveat as the backend's own billing row |
 
 ## Tools, packages & software
 
@@ -595,3 +717,16 @@ to forward real webhook events to this running app locally.
 | `Microsoft.EntityFrameworkCore.Sqlite` | `11.0.1` | A real relational engine for multi-tenancy/audit tests — InMemory doesn't enforce what these tests need to prove |
 | `ClosedXML` | `0.105.1` | Building real test `.xlsx` files in-memory |
 | `coverlet.collector` | `6.0.4` | Code coverage |
+
+**Frontend packages**
+
+| Package | Version | Why it's used |
+|---|---|---|
+| `@angular/core` / `common` / `compiler` / `forms` / `platform-browser` / `router` | `^22.3.0` | Angular, zoneless — signals for state, standalone components, `@for`/`@if` control flow |
+| `rxjs` | `~7.8.0` | `HttpClient` observables, the `switchMap`-chained signup flow, the silent-refresh-then-retry interceptor |
+| `@angular/cli` / `@angular/build` | `^22.3.2` | Build tooling (esbuild-based) |
+| `vitest` | `^5.0.0` | Angular 22's own default test runner (replaces Karma) — no browser/Docker needed, runs against `jsdom` |
+
+Live browser verification (signup → ... → logout, the flow that found bugs #13 and #14) used a
+one-off Playwright script run outside this repo, not a committed project dependency — this
+project has no end-to-end test suite checked in yet (see the pending CI/CD phase).

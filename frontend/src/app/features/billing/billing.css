@@ -1,0 +1,30 @@
+.subscription-card {
+  margin-bottom: 1.5rem;
+}
+
+.billing-email-field {
+  max-width: 320px;
+  margin-bottom: 1rem;
+}
+
+.checkout-result {
+  margin-bottom: 1rem;
+  word-break: break-all;
+}
+
+.plans-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 1rem;
+}
+
+.plan-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.plan-price {
+  font-weight: 600;
+  font-size: 1.1rem;
+}

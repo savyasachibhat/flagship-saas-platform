@@ -1,0 +1,80 @@
+<div class="page-header">
+  <h1>Tickets</h1>
+  <div class="actions">
+    <button class="btn btn-ghost" (click)="exportCsv()">Export CSV</button>
+    <button class="btn" (click)="showCreateForm.set(!showCreateForm())">
+      {{ showCreateForm() ? 'Cancel' : 'New ticket' }}
+    </button>
+  </div>
+</div>
+
+<div class="search-bar">
+  <input
+    type="text"
+    placeholder="Search tickets..."
+    [ngModel]="searchQuery()"
+    (ngModelChange)="searchQuery.set($event)"
+    (keyup.enter)="search()"
+  />
+  <button class="btn btn-ghost" (click)="search()">Search</button>
+</div>
+
+@if (showCreateForm()) {
+  <form class="card create-form" (ngSubmit)="createTicket()">
+    <div class="field">
+      <label for="customer">Customer</label>
+      <select id="customer" name="customer" [(ngModel)]="newTicket.customerId" required>
+        <option value="" disabled>Select a customer</option>
+        @for (customer of customers(); track customer.id) {
+          <option [value]="customer.id">{{ customer.name }}</option>
+        }
+      </select>
+    </div>
+    <div class="field">
+      <label for="subject">Subject</label>
+      <input id="subject" name="subject" type="text" [(ngModel)]="newTicket.subject" required />
+    </div>
+    <div class="field">
+      <label for="description">Description</label>
+      <textarea id="description" name="description" rows="3" [(ngModel)]="newTicket.description"></textarea>
+    </div>
+    <div class="field">
+      <label for="priority">Priority</label>
+      <select id="priority" name="priority" [(ngModel)]="newTicket.priority">
+        @for (priority of priorities; track priority) {
+          <option [value]="priority">{{ priority }}</option>
+        }
+      </select>
+    </div>
+    <button type="submit" class="btn" [disabled]="!newTicket.customerId || !newTicket.subject">Create ticket</button>
+  </form>
+}
+
+@if (loading()) {
+  <p class="muted">Loading tickets...</p>
+} @else if (tickets().length === 0) {
+  <p class="muted">No tickets yet.</p>
+} @else {
+  <table>
+    <thead>
+      <tr>
+        <th>Subject</th>
+        <th>Customer</th>
+        <th>Status</th>
+        <th>Priority</th>
+        <th>Last activity</th>
+      </tr>
+    </thead>
+    <tbody>
+      @for (ticket of tickets(); track ticket.id) {
+        <tr>
+          <td><a [routerLink]="['/tickets', ticket.id]">{{ ticket.subject }}</a></td>
+          <td>{{ customerName(ticket.customerId) }}</td>
+          <td><span [class]="statusBadgeClass(ticket.status)">{{ ticket.status }}</span></td>
+          <td><span [class]="priorityBadgeClass(ticket.priority)">{{ ticket.priority }}</span></td>
+          <td>{{ ticket.lastActivityAtUtc | date: 'medium' }}</td>
+        </tr>
+      }
+    </tbody>
+  </table>
+}
