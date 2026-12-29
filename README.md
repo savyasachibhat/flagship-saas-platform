@@ -24,7 +24,8 @@ original, un-extended version stays in the learning-lab repo as the simpler refe
 - **Queues and background jobs**: the outbox pattern + a message bus (Azure Service Bus, ready to connect, with a fully functional in-memory default) for subscription-activated welcome notifications, ported from `10-microservices`; a Hangfire recurring job (daily tenant digest), a deliberately different tool than the existing `TicketEscalationSweepService` timer loop — see "Queues and background jobs" below
 - **Observability**: OpenTelemetry tracing + metrics (ASP.NET Core/HttpClient/.NET runtime auto-instrumentation plus custom business counters), correlation IDs tying logs and traces together, ported from `10-microservices` — see "Observability" below
 - **An Angular admin dashboard**: zoneless, standalone-component frontend covering auth (signup/login/JWT refresh), tickets (list/search/detail/comments/attachments/status transitions/CSV export/PDF report), customers (list/create/delete/Excel import), and billing (plan catalog/subscription status/checkout) — see "Frontend" below
-- **Fourteen genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
+- **A full local Docker stack**: multi-stage Dockerfiles for the API and the frontend, plus SQL Server/Redis/Elasticsearch, wired together with `docker-compose.yml` — see "Docker" below
+- **Fifteen genuine bugs found and fixed before/while shipping**, not just features that happened to work — see "Real bugs found" below
 
 ## Architecture
 
@@ -74,6 +75,7 @@ saas-platform/
                             CorrelationIdMiddleware - runs first, ties logs + traces together
       Migrations/          EF Core migrations (InitialCreate, AddBilling, AddOutbox) - not
                             EnsureCreated(), see bug #6 below
+      Dockerfile           Multi-stage: dotnet SDK (restore + publish) -> aspnet runtime
     tests/SupportHub.Tests/
       Domain/              TicketTests - pure unit tests, no database
       Infrastructure/      MultiTenancyIsolationTests, AuditAndDomainEventTests (Sqlite)
@@ -81,8 +83,11 @@ saas-platform/
                             MessagingTests (outbox->bus->consumer end to end), TenantDigestJobTests,
                             CorrelationIdTests, TestAuthHelper, StripeTestEvents (genuine Stripe-
                             signed test payloads)
-  docker-compose.yml       Elasticsearch, for the search feature specifically (not run - no Docker)
+  docker-compose.yml       Full local stack: api, frontend, sqlserver, redis, elasticsearch (not
+                           run - no Docker in this environment, see "Docker" below)
   frontend/
+    Dockerfile             Multi-stage: node (npm ci + ng build --configuration docker) -> nginx
+    nginx.conf             Serves the SPA, reverse-proxies /api, /graphql, /hangfire, /health
     src/app/
       core/
         models/            TypeScript interfaces mirroring the backend's DTOs (auth/ticket/customer/billing)
@@ -390,9 +395,44 @@ Close → Reopen → Close again → delete the customer → log out. This is wh
 same-origin by construction and has no browser in the loop, so neither bug was reachable from
 `dotnet test` at all.
 
+## Docker
+
+A full local stack — API, frontend, SQL Server, Redis, and Elasticsearch — wired together with
+one `docker-compose.yml` at the repo root. Honest caveat up front, same as the rest of this
+project's "ready to connect, not pre-connected" integrations: **this has not been built or run —
+no Docker in this environment.** Every Dockerfile and `docker-compose.yml` env var was written by
+reading the real, already-live-verified `Program.cs`/`appsettings.json` config keys directly
+(`ConnectionStrings:DefaultConnection`/`:Redis`, `Elasticsearch:Uri`, `Cors:AllowedOrigins`), not
+guessed — and the exact commands each Dockerfile runs (`dotnet publish -c Release`, `npm ci`,
+`ng build --configuration docker`) were all run directly on the host and confirmed to succeed, the
+closest verification available without Docker itself. Building and actually running the compose
+stack is a documented gap, not a hidden one.
+
+- **`backend/src/SupportHub.Api/Dockerfile`**: multi-stage — `dotnet restore`/`publish -c Release`
+  on the full SDK image, copied into the much smaller `aspnet` runtime-only image for the final
+  stage. `ASPNETCORE_URLS=http://+:8080` matches `docker-compose.yml`'s own `8080:8080` mapping.
+- **`frontend/Dockerfile`**: multi-stage — `npm ci` + `ng build --configuration docker` on a node
+  image, copied into an `nginx` image for the final stage (no Node runtime shipped).
+- **A third Angular build configuration, `docker`** (`angular.json`), alongside the existing
+  `development`/`production` ones — swaps in a new `environment.docker.ts`
+  (`apiBaseUrl: ''`) via `fileReplacements`. `frontend/nginx.conf` reverse-proxies `/api`,
+  `/graphql`, `/hangfire`, and `/health` to the `api` container on the *same* origin the frontend
+  is served from, so every request the frontend's own services build is same-origin inside
+  docker-compose — no CORS configuration needed for this path at all, unlike the Angular dev
+  server (`localhost:4200`) talking to `dotnet run` (`localhost:5280`), which is genuinely
+  cross-origin (see bug #13).
+- **Found while wiring this up: the `production` Angular build configuration had no
+  `fileReplacements` entry at all**, so it was silently still shipping `localhost:5280` baked into
+  what was supposed to be a deployable production bundle — see bug #15 below.
+- **Stripe, Azure Service Bus, and Azure Blob Storage are deliberately not containerized.** No
+  local emulator is adopted for any of them here — they stay exactly as documented elsewhere in
+  this README ("ready to connect, not pre-connected"): blank config, a fully functional local
+  substitute used instead (in-memory message channel, local disk attachment storage). Nothing
+  about running in Docker changes that story.
+
 ## Real bugs found (not just features that happened to work)
 
-Fourteen genuine bugs, each found by actually running something and checking, not by assuming a
+Fifteen genuine bugs, each found by actually running something and checking, not by assuming a
 plausible-sounding pattern was correct:
 
 1. **Infinite recursion in SaveChangesInterceptor, caught before it shipped.** A throwaway console
@@ -535,6 +575,21 @@ plausible-sounding pattern was correct:
     Close → Reopen → Open) and asserts the correct button is visible at every single step, not
     just that the final state looks right — this exact regression is now also covered by a
     dedicated `ticket-detail.spec.ts` unit test, so it can't silently return.
+15. **The `production` Angular build configuration had no `fileReplacements` entry at all**,
+    found while wiring up the Docker build (which needed a *third* configuration, `docker`, and
+    that work is what prompted actually checking whether `production` did what it claimed).
+    `ng build --configuration production` was silently still importing the *dev*
+    `environment.ts` (`apiBaseUrl: 'http://localhost:5280'`), not `environment.prod.ts` — the
+    file existed, was correctly named, and was never wired in. Confirmed directly, not assumed:
+    grepped the built `main-*.js` bundle and found the literal string `localhost:5280` baked into
+    what was supposed to be a deployable production bundle. Fixed by adding the missing
+    `fileReplacements` entry to the `production` configuration in `angular.json`; re-verified by
+    rebuilding and grepping again — the bundle now contains `api-origin-placeholder` (the correct,
+    honest "replace me at real deploy time" value) instead, and a separate grep against the new
+    `docker` configuration's own bundle confirmed neither string leaks in there either (empty
+    `apiBaseUrl`, as intended for the nginx-reverse-proxied path). Left as originally written,
+    this would have shipped a "production" frontend that only ever worked from the laptop it was
+    built on.
 
 ## API reference
 
@@ -638,6 +693,18 @@ tokens), the `App` root component, and `ticket-detail.spec.ts`'s three-case cove
 which action button (Resolve/Close/Reopen) is correct for each ticket status — the dedicated
 regression test for bug #14.
 
+### Docker (full stack)
+
+```bash
+docker compose up --build
+```
+Builds and starts everything: `sqlserver`, `redis`, `elasticsearch`, the `api` (port `8080`,
+Swagger at `/swagger`, waits on `sqlserver`'s healthcheck before starting), and the `frontend`
+(port `8081`, nginx reverse-proxying `/api`/`/graphql`/`/hangfire`/`/health` to `api` on the same
+origin — open `http://localhost:8081` and sign up, no CORS config needed for this path at all).
+**Not run in this environment — no Docker here** (see "Docker" above for exactly what was and
+wasn't possible to verify without it).
+
 ## What's verified live vs. not
 
 | Feature | Verified | Not yet verified |
@@ -665,6 +732,8 @@ regression test for bug #14.
 | Frontend — auth, tickets, customers, billing UI | **Fully live-verified with a real headless-Chromium Playwright script against both the real running backend and frontend** (not the scaffolded test host, not manual clicking): signup → login redirect → create customer → create ticket → search → comment → attachment upload/download → PDF report → CSV export → the full Resolve/Close/Reopen lifecycle → delete customer → logout — this is what found bugs #13 and #14 | A real OAuth consent screen for SSO login from the frontend (same caveat as the backend's own SSO row) |
 | Frontend — CORS | **Fully live-verified**: confirmed the pre-fix failure mode directly (`No 'Access-Control-Allow-Origin' header`, every request blocked) and confirmed the fix with a clean Playwright run afterward | A real deployed origin (Azure Static Web App) calling the real deployed API — not deployed yet |
 | Frontend — checkout | Honest degraded-mode message ("Checkout could not reach Stripe") verified live against the real backend with no Stripe key configured | A real Stripe-hosted checkout redirect — no Stripe account connected, same caveat as the backend's own billing row |
+| Frontend — production/docker build configs | **Fully verified, and this is what found bug #15**: grepped the built bundle for each of the three configurations (`development`/`production`/`docker`) and confirmed each one embeds exactly the environment file it's supposed to, not the dev default | A real browser loading the `docker`-configuration bundle through nginx's reverse proxy — no Docker in this environment |
+| Docker (`backend` + `frontend` Dockerfiles, `docker-compose.yml`) | The exact commands each Dockerfile runs (`dotnet restore`/`publish -c Release`, `npm ci`, `ng build --configuration docker`) all run directly on the host and confirmed to succeed; the compose file's YAML syntax and env var shapes checked with a YAML parser | Actually building the images or running the compose stack — no Docker in this environment at all |
 
 ## Tools, packages & software
 
@@ -677,6 +746,7 @@ regression test for bug #14.
 | Elasticsearch | Not run (no Docker) | Real full-text search, once `Elasticsearch:Uri` is configured |
 | Redis | Not run (no Docker) | Distributed cache — the app runs correctly without it (see bugs #9-10); real caching behavior itself isn't exercised live here |
 | Azure Service Bus | Not connected (no Azure account) | Message bus for the outbox pattern — a fully functional in-memory channel is used instead, exercised by every test |
+| Docker / Docker Compose | Not available in this environment | Containerizes the full stack (`backend`/`frontend` Dockerfiles + `docker-compose.yml`) — written and host-verified command-by-command, not build/run-verified, see "Docker" above |
 
 **Backend packages**
 

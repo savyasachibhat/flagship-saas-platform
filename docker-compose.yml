@@ -1,12 +1,37 @@
-# Local dev stack for the search feature specifically - SQL Server LocalDB (what the API uses
-# by default for everything else) isn't containerized here, only Elasticsearch, since that's the
-# one dependency this project doesn't already have a local story for.
+# Full local stack: API, frontend, SQL Server, Redis, and Elasticsearch - everything this project
+# can meaningfully run in containers with zero paid/cloud accounts. Stripe, Azure Service Bus, and
+# Azure Blob Storage are deliberately NOT containerized here (no local emulator story this project
+# has chosen to adopt) - they stay in their existing "ready to connect, not pre-connected" mode:
+# blank config, a fully functional local substitute (in-memory message channel, local disk
+# attachment storage) used instead, exactly as already documented in the main README.
 #
-# NOT RUN - no Docker on the machine this was written on (see README.md's "Full-text search"
-# section). The API's SqlLikeTicketSearchIndex (the default, used when Elasticsearch:Uri is
-# unset) needs none of this - this compose file only matters once you want to actually exercise
-# ElasticsearchTicketSearchIndex for real.
+# NOT RUN - no Docker on the machine this was written on (see the main README's "What's verified
+# live vs. not" table). Every Dockerfile/image/env var here was written by reading the real,
+# already-live-verified Program.cs/appsettings.json config keys directly, not guessed - but
+# actually building and running this stack is a documented gap, not something that's been hidden.
 services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "SupportHub_Dev_P4ssw0rd!"
+    ports:
+      - "1433:1433"
+    volumes:
+      - sqlserver-data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
     environment:
@@ -18,5 +43,36 @@ services:
     volumes:
       - elasticsearch-data:/usr/share/elasticsearch/data
 
+  api:
+    build:
+      context: ./backend
+      dockerfile: src/SupportHub.Api/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      # Development, not Production - this compose file is a local-dev stack (Swagger/GraphQL IDE
+      # enabled), not the real deployment target. The Azure deployment (separate, later phase) runs
+      # as Production with its own real config, not this file's dev placeholders.
+      ASPNETCORE_ENVIRONMENT: "Development"
+      ConnectionStrings__DefaultConnection: "Server=sqlserver,1433;Database=SupportHubDb;User Id=sa;Password=SupportHub_Dev_P4ssw0rd!;TrustServerCertificate=True;"
+      ConnectionStrings__Redis: "redis:6379,abortConnect=false,connectTimeout=1000,syncTimeout=1000,connectRetry=1"
+      Elasticsearch__Uri: "" # genuinely optional - SqlLikeTicketSearchIndex (the default) needs none of this; set to http://elasticsearch:9200 to exercise the real search implementation instead
+      Cors__AllowedOrigins__0: "http://localhost:8081"
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "8081:80"
+    depends_on:
+      - api
+
 volumes:
+  sqlserver-data:
+  redis-data:
   elasticsearch-data:
